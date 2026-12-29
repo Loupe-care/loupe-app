@@ -1,0 +1,27 @@
+[package]
+name = "loupe-client-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Shared headless Rust core for Loupe clients: .loupe archive verification, LCAL v1 parsing, and loupe-server HTTP sync."
+
+[dependencies]
+base64 = "0.22"
+crc32fast = "1.4"
+ed25519-dalek = "2"
+hex = "0.4"
+jpeg-decoder = "0.3"
+nusb = "0.1"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "time", "rt"] }
+url = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,16 @@
+# Node / Vite
+node_modules/
+dist/
+
+# Rust / Tauri
+target/
+**/target/
+src-tauri/gen/schemas/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.env
+.env.*

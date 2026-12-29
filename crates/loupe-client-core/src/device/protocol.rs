@@ -1,0 +1,525 @@
+//! Exact Rust mirror of `firmware/Loupe-Mainboard/app/Inc/loupe_protocol.h` (`LUP2` + `ART1`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::LoupeError;
+
+pub const LUP2_MAGIC: [u8; 4] = *b"LUP2";
+pub const ART1_MAGIC: [u8; 4] = *b"ART1";
+pub const LOUPE_PROTO_VERSION: u16 = 2;
+pub const PKT_HEADER_LEN: usize = 16;
+pub const BURST_HEADER_LEN: usize = 32;
+pub const PKT_FLAG_CRC32: u8 = 1 << 0;
+/// Strategy B raw-CFA preview: payload is a grayscale-Y JPEG (flat 0x80 chroma)
+/// encoding the 4x4 VD16GZ RGB-IR CFA mosaic (`1120x1360`, `y_offset = 2`).
+pub const PKT_FLAG_RAW_CFA: u8 = 1 << 1;
+
+pub const CFG_MASK_PREVIEW_ENABLED: u32 = 1 << 0;
+pub const CFG_MASK_LIGHT_MODE: u32 = 1 << 1;
+pub const CFG_MASK_PREVIEW_FPS: u32 = 1 << 2;
+pub const CFG_MASK_JPEG_QUALITY: u32 = 1 << 3;
+pub const CFG_MASK_EXPOSURE_US: u32 = 1 << 4;
+pub const CFG_MASK_GAIN_X100: u32 = 1 << 5;
+pub const CFG_MASK_PREVIEW_RES: u32 = 1 << 6;
+
+pub const PREVIEW_RES_AUTO: u8 = 0;
+pub const PREVIEW_RES_BINNED_272: u8 = 1;
+pub const PREVIEW_RES_FULL_1120: u8 = 2;
+
+pub const WIRE_XPORT_NONE: u8 = 0;
+pub const WIRE_XPORT_WIFI: u8 = 1;
+pub const WIRE_XPORT_USB: u8 = 2;
+
+pub const EVT_REASON_NONE: u8 = 0;
+pub const EVT_REASON_STATE_CHANGE: u8 = 1;
+pub const EVT_REASON_TRANSPORT_SWITCH: u8 = 2;
+pub const EVT_REASON_BUTTON_SHORT: u8 = 3;
+pub const EVT_REASON_THERMAL_FAULT: u8 = 4;
+pub const EVT_REASON_OVP_FAULT: u8 = 5;
+pub const EVT_REASON_SKIN_SEAL_FAIL: u8 = 6;
+pub const EVT_REASON_BURST_ABORTED: u8 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PacketType {
+    CmdHello = 0x01,
+    RspHelloAck = 0x02,
+    CmdPing = 0x03,
+    RspPong = 0x04,
+    CmdBye = 0x05,
+    CmdSetConfig = 0x10,
+    RspConfig = 0x11,
+    CmdGetConfig = 0x12,
+    CmdCaptureBurst = 0x20,
+    DataPreviewMjpeg = 0x30,
+    DataBurstDump = 0x31,
+    RspBurstAck = 0x32,
+    EvtStatus = 0x40,
+}
+
+impl PacketType {
+    pub fn from_u8(v: u8) -> Result<Self, LoupeError> {
+        match v {
+            0x01 => Ok(Self::CmdHello),
+            0x02 => Ok(Self::RspHelloAck),
+            0x03 => Ok(Self::CmdPing),
+            0x04 => Ok(Self::RspPong),
+            0x05 => Ok(Self::CmdBye),
+            0x10 => Ok(Self::CmdSetConfig),
+            0x11 => Ok(Self::RspConfig),
+            0x12 => Ok(Self::CmdGetConfig),
+            0x20 => Ok(Self::CmdCaptureBurst),
+            0x30 => Ok(Self::DataPreviewMjpeg),
+            0x31 => Ok(Self::DataBurstDump),
+            0x32 => Ok(Self::RspBurstAck),
+            0x40 => Ok(Self::EvtStatus),
+            other => Err(LoupeError::Protocol(format!(
+                "unknown LUP2 packet type: 0x{other:02X}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub pkt_type: PacketType,
+    pub flags: u8,
+    pub seq: u16,
+    pub payload_len: u32,
+    pub crc32: u32,
+}
+
+impl PacketHeader {
+    pub fn new(pkt_type: PacketType, seq: u16, payload: &[u8], with_crc: bool) -> Self {
+        Self::with_flags(pkt_type, 0, seq, payload, with_crc)
+    }
+
+    pub fn with_flags(
+        pkt_type: PacketType,
+        extra_flags: u8,
+        seq: u16,
+        payload: &[u8],
+        with_crc: bool,
+    ) -> Self {
+        let crc_enabled = with_crc && !payload.is_empty();
+        let crc32 = if crc_enabled {
+            crc32fast::hash(payload)
+        } else {
+            0
+        };
+        let mut flags = extra_flags & !PKT_FLAG_CRC32;
+        if crc_enabled {
+            flags |= PKT_FLAG_CRC32;
+        }
+        Self {
+            pkt_type,
+            flags,
+            seq,
+            payload_len: payload.len() as u32,
+            crc32,
+        }
+    }
+
+    pub fn is_raw_cfa(&self) -> bool {
+        (self.flags & PKT_FLAG_RAW_CFA) != 0
+    }
+
+    pub fn encode(&self) -> [u8; PKT_HEADER_LEN] {
+        let mut buf = [0u8; PKT_HEADER_LEN];
+        buf[0..4].copy_from_slice(&LUP2_MAGIC);
+        buf[4] = self.pkt_type as u8;
+        buf[5] = self.flags;
+        buf[6..8].copy_from_slice(&self.seq.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.crc32.to_le_bytes());
+        buf
+    }
+
+    pub fn decode(buf: &[u8; PKT_HEADER_LEN]) -> Result<Self, LoupeError> {
+        if buf[0..4] != LUP2_MAGIC {
+            return Err(LoupeError::Protocol(format!(
+                "invalid LUP2 magic: {:?}",
+                &buf[0..4]
+            )));
+        }
+        Ok(Self {
+            pkt_type: PacketType::from_u8(buf[4])?,
+            flags: buf[5],
+            seq: u16::from_le_bytes([buf[6], buf[7]]),
+            payload_len: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            crc32: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        })
+    }
+
+    pub fn verify_payload_crc(&self, payload: &[u8]) -> Result<(), LoupeError> {
+        if (self.flags & PKT_FLAG_CRC32) != 0 && !payload.is_empty() {
+            let actual = crc32fast::hash(payload);
+            if actual != self.crc32 {
+                return Err(LoupeError::Protocol(format!(
+                    "LUP2 CRC32 mismatch: expected 0x{:08X}, got 0x{:08X}",
+                    self.crc32, actual
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmdHello {
+    pub proto_ver: u16,
+    pub client_os: u8,
+    pub capabilities: u8,
+}
+
+impl CmdHello {
+    pub fn current_os() -> Self {
+        let client_os = if cfg!(target_os = "macos") {
+            1
+        } else if cfg!(target_os = "windows") {
+            2
+        } else if cfg!(target_os = "linux") {
+            3
+        } else if cfg!(target_os = "ios") {
+            4
+        } else if cfg!(target_os = "android") {
+            5
+        } else {
+            0
+        };
+        Self {
+            proto_ver: LOUPE_PROTO_VERSION,
+            client_os,
+            capabilities: 0,
+        }
+    }
+
+    pub fn encode(&self) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        out[0..2].copy_from_slice(&self.proto_ver.to_le_bytes());
+        out[2] = self.client_os;
+        out[3] = self.capabilities;
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < 4 {
+            return Err(LoupeError::Protocol("CMD_HELLO payload too short".into()));
+        }
+        Ok(Self {
+            proto_ver: u16::from_le_bytes([bytes[0], bytes[1]]),
+            client_os: bytes[2],
+            capabilities: bytes[3],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RspHelloAck {
+    pub proto_ver: u16,
+    pub active_transport: u8,
+    pub burst_frames: u8,
+    pub preview_w: u16,
+    pub preview_h: u16,
+    pub cam_w: u16,
+    pub cam_h: u16,
+    pub fw_ver: String,
+    pub serial: String,
+}
+
+impl RspHelloAck {
+    pub const LEN: usize = 52;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..2].copy_from_slice(&self.proto_ver.to_le_bytes());
+        out[2] = self.active_transport;
+        out[3] = self.burst_frames;
+        out[4..6].copy_from_slice(&self.preview_w.to_le_bytes());
+        out[6..8].copy_from_slice(&self.preview_h.to_le_bytes());
+        out[8..10].copy_from_slice(&self.cam_w.to_le_bytes());
+        out[10..12].copy_from_slice(&self.cam_h.to_le_bytes());
+        copy_cstr(&mut out[12..28], &self.fw_ver);
+        copy_cstr(&mut out[28..52], &self.serial);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::LEN {
+            return Err(LoupeError::Protocol(
+                "RSP_HELLO_ACK payload too short".into(),
+            ));
+        }
+        Ok(Self {
+            proto_ver: u16::from_le_bytes([bytes[0], bytes[1]]),
+            active_transport: bytes[2],
+            burst_frames: bytes[3],
+            preview_w: u16::from_le_bytes([bytes[4], bytes[5]]),
+            preview_h: u16::from_le_bytes([bytes[6], bytes[7]]),
+            cam_w: u16::from_le_bytes([bytes[8], bytes[9]]),
+            cam_h: u16::from_le_bytes([bytes[10], bytes[11]]),
+            fw_ver: read_cstr(&bytes[12..28]),
+            serial: read_cstr(&bytes[28..52]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DeviceTelemetry {
+    pub temp_led_c: f32,
+    pub temp_sensor_c: f32,
+    pub tof_distance_mm: f32,
+    pub hydration_pf: f32,
+    pub battery_mv: u32,
+    pub charging: bool,
+    pub skin_seal: bool,
+    pub transport: u8,
+    pub device_state: u8,
+}
+
+impl DeviceTelemetry {
+    pub const LEN: usize = 24;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.temp_led_c.to_le_bytes());
+        out[4..8].copy_from_slice(&self.temp_sensor_c.to_le_bytes());
+        out[8..12].copy_from_slice(&self.tof_distance_mm.to_le_bytes());
+        out[12..16].copy_from_slice(&self.hydration_pf.to_le_bytes());
+        out[16..20].copy_from_slice(&self.battery_mv.to_le_bytes());
+        out[20] = u8::from(self.charging);
+        out[21] = u8::from(self.skin_seal);
+        out[22] = self.transport;
+        out[23] = self.device_state;
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::LEN {
+            return Err(LoupeError::Protocol("RSP_PONG payload too short".into()));
+        }
+        Ok(Self {
+            temp_led_c: read_f32(&bytes[0..4]),
+            temp_sensor_c: read_f32(&bytes[4..8]),
+            tof_distance_mm: read_f32(&bytes[8..12]),
+            hydration_pf: read_f32(&bytes[12..16]),
+            battery_mv: read_u32(&bytes[16..20]),
+            charging: bytes[20] != 0,
+            skin_seal: bytes[21] != 0,
+            transport: bytes[22],
+            device_state: bytes[23],
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeviceConfig {
+    pub mask: u32,
+    pub preview_enabled: u8,
+    pub light_mode: u8,
+    pub preview_fps: u8,
+    pub jpeg_quality: u8,
+    pub exposure_us: u32,
+    pub gain_x100: u16,
+    pub preview_res: u8,
+    pub reserved: u8,
+}
+
+impl DeviceConfig {
+    pub const LEN: usize = 16;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.mask.to_le_bytes());
+        out[4] = self.preview_enabled;
+        out[5] = self.light_mode;
+        out[6] = self.preview_fps;
+        out[7] = self.jpeg_quality;
+        out[8..12].copy_from_slice(&self.exposure_us.to_le_bytes());
+        out[12..14].copy_from_slice(&self.gain_x100.to_le_bytes());
+        out[14] = self.preview_res;
+        out[15] = self.reserved;
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::LEN {
+            return Err(LoupeError::Protocol("DeviceConfig payload too short".into()));
+        }
+        Ok(Self {
+            mask: read_u32(&bytes[0..4]),
+            preview_enabled: bytes[4],
+            light_mode: bytes[5],
+            preview_fps: bytes[6],
+            jpeg_quality: bytes[7],
+            exposure_us: read_u32(&bytes[8..12]),
+            gain_x100: u16::from_le_bytes([bytes[12], bytes[13]]),
+            preview_res: bytes[14],
+            reserved: bytes[15],
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmdCaptureBurst {
+    pub require_skin_seal: bool,
+    pub recipe_mask: u16,
+}
+
+impl CmdCaptureBurst {
+    pub fn encode(&self) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        out[0] = u8::from(self.require_skin_seal);
+        out[1] = 0;
+        out[2..4].copy_from_slice(&self.recipe_mask.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < 4 {
+            return Err(LoupeError::Protocol(
+                "CMD_CAPTURE_BURST payload too short".into(),
+            ));
+        }
+        Ok(Self {
+            require_skin_seal: bytes[0] != 0,
+            recipe_mask: u16::from_le_bytes([bytes[2], bytes[3]]),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RspBurstAck {
+    pub burst_id: u32,
+    pub status: u8,
+}
+
+impl RspBurstAck {
+    pub fn encode(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&self.burst_id.to_le_bytes());
+        out[4] = self.status;
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < 8 {
+            return Err(LoupeError::Protocol("RSP_BURST_ACK payload too short".into()));
+        }
+        Ok(Self {
+            burst_id: read_u32(&bytes[0..4]),
+            status: bytes[4],
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvtStatus {
+    pub device_state: u8,
+    pub active_transport: u8,
+    pub fault_flags: u8,
+    pub reason: u8,
+}
+
+impl EvtStatus {
+    pub fn encode(&self) -> [u8; 4] {
+        [
+            self.device_state,
+            self.active_transport,
+            self.fault_flags,
+            self.reason,
+        ]
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < 4 {
+            return Err(LoupeError::Protocol("EVT_STATUS payload too short".into()));
+        }
+        Ok(Self {
+            device_state: bytes[0],
+            active_transport: bytes[1],
+            fault_flags: bytes[2],
+            reason: bytes[3],
+        })
+    }
+}
+
+/// 32-byte `ART1` burst header nested inside `DATA_BURST_DUMP`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BurstHeader {
+    pub burst_id: u32,
+    pub num_frames: u16,
+    pub width: u16,
+    pub height: u16,
+    pub bpp_code: u16,
+    pub payload_sz: u32,
+    pub led_temp_c: f32,
+    pub tof_mm: f32,
+    pub crc32: u32,
+}
+
+impl BurstHeader {
+    pub fn encode(&self) -> [u8; BURST_HEADER_LEN] {
+        let mut out = [0u8; BURST_HEADER_LEN];
+        out[0..4].copy_from_slice(&ART1_MAGIC);
+        out[4..8].copy_from_slice(&self.burst_id.to_le_bytes());
+        out[8..10].copy_from_slice(&self.num_frames.to_le_bytes());
+        out[10..12].copy_from_slice(&self.width.to_le_bytes());
+        out[12..14].copy_from_slice(&self.height.to_le_bytes());
+        out[14..16].copy_from_slice(&self.bpp_code.to_le_bytes());
+        out[16..20].copy_from_slice(&self.payload_sz.to_le_bytes());
+        out[20..24].copy_from_slice(&self.led_temp_c.to_le_bytes());
+        out[24..28].copy_from_slice(&self.tof_mm.to_le_bytes());
+        out[28..32].copy_from_slice(&self.crc32.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < BURST_HEADER_LEN {
+            return Err(LoupeError::Protocol("ART1 burst header too short".into()));
+        }
+        if bytes[0..4] != ART1_MAGIC {
+            return Err(LoupeError::Protocol(format!(
+                "invalid ART1 magic: {:?}",
+                &bytes[0..4]
+            )));
+        }
+        Ok(Self {
+            burst_id: read_u32(&bytes[4..8]),
+            num_frames: u16::from_le_bytes([bytes[8], bytes[9]]),
+            width: u16::from_le_bytes([bytes[10], bytes[11]]),
+            height: u16::from_le_bytes([bytes[12], bytes[13]]),
+            bpp_code: u16::from_le_bytes([bytes[14], bytes[15]]),
+            payload_sz: read_u32(&bytes[16..20]),
+            led_temp_c: read_f32(&bytes[20..24]),
+            tof_mm: read_f32(&bytes[24..28]),
+            crc32: read_u32(&bytes[28..32]),
+        })
+    }
+
+    pub fn verify_crc(&self, payload: &[u8]) -> bool {
+        if self.crc32 == 0 {
+            return true;
+        }
+        crc32fast::hash(payload) == self.crc32
+    }
+}
+
+fn read_u32(slice: &[u8]) -> u32 {
+    u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+}
+
+fn read_f32(slice: &[u8]) -> f32 {
+    f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+}
+
+fn copy_cstr(dst: &mut [u8], s: &str) {
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(dst.len().saturating_sub(1));
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+fn read_cstr(src: &[u8]) -> String {
+    let end = src.iter().position(|&b| b == 0).unwrap_or(src.len());
+    String::from_utf8_lossy(&src[..end]).into_owned()
+}

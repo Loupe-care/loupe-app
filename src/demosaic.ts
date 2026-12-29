@@ -1,0 +1,402 @@
+import type { PreviewFramePacket } from "./types";
+
+export type DemosaicGammaMode = "sqrt" | "srgb" | "linear";
+
+export interface DemosaicRenderOptions {
+  /** Sensor X offset relative to full VD16GZ array (default 0). */
+  originX?: number;
+  /** Sensor Y offset relative to full VD16GZ array (default 2 for VENC 1120x1360 preview). */
+  originY?: number;
+  /** Fraction of IR subtracted from R, G, and B (default 0.375 = 3/8). */
+  irSubtractWeight?: number;
+  /** Output transfer curve (default "sqrt", matching firmware loupe_jpeg.c). */
+  gammaMode?: DemosaicGammaMode;
+}
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+const vec2 POS[4] = vec2[4](
+  vec2(-1.0, -1.0),
+  vec2( 1.0, -1.0),
+  vec2(-1.0,  1.0),
+  vec2( 1.0,  1.0)
+);
+out vec2 v_uv;
+void main() {
+  vec2 p = POS[gl_VertexID];
+  v_uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+
+const FRAG_RAW_CFA_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D u_tex;
+uniform ivec2 u_size;
+uniform ivec2 u_origin;
+uniform float u_irWeight;
+uniform int u_gammaMode; // 0=sqrt, 1=srgb, 2=linear
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+int mirrorCfaCoord(int coord, int len) {
+  if (coord < 0) {
+    return min(coord + 4, len - 1);
+  }
+  if (coord >= len) {
+    return max(coord - 4, 0);
+  }
+  return coord;
+}
+
+float fetchPx(ivec2 base, int dx, int dy) {
+  int nx = mirrorCfaCoord(base.x + dx, u_size.x);
+  int ny = mirrorCfaCoord(base.y + dy, u_size.y);
+  return texelFetch(u_tex, ivec2(nx, ny), 0).r;
+}
+
+float applyGamma(float x) {
+  float v = clamp(x, 0.0, 1.0);
+  if (u_gammaMode == 0) {
+    return sqrt(v);
+  }
+  if (u_gammaMode == 1) {
+    return v <= 0.0031308 ? (12.92 * v) : (1.055 * pow(v, 1.0 / 2.4) - 0.055);
+  }
+  return v;
+}
+
+void main() {
+  ivec2 px = clamp(ivec2(floor(v_uv * vec2(u_size))), ivec2(0), u_size - ivec2(1));
+  int sx = (px.x + u_origin.x) & 3;
+  int sy = (px.y + u_origin.y) & 3;
+  bool syEven = (sy & 1) == 0;
+  bool sxEven = (sx & 1) == 0;
+
+  float c = fetchPx(px, 0, 0);
+  float r = 0.0;
+  float g = 0.0;
+  float b = 0.0;
+  float ir = 0.0;
+
+  if (syEven && sxEven) {
+    // Case A: G native
+    g = c;
+    ir = 0.5 * (fetchPx(px, -1, 0) + fetchPx(px, 1, 0));
+    float rUp = 0.25 * (2.0 * fetchPx(px, 0, -1) + fetchPx(px, -2, 1) + fetchPx(px, 2, 1));
+    float rDn = 0.25 * (2.0 * fetchPx(px, 0,  1) + fetchPx(px, -2, -1) + fetchPx(px, 2, -1));
+    if (sy == sx) {
+      r = rUp; b = rDn;
+    } else {
+      r = rDn; b = rUp;
+    }
+  } else if (syEven && !sxEven) {
+    // Case B: IR native
+    ir = c;
+    g = 0.25 * (fetchPx(px, -1, 0) + fetchPx(px, 1, 0) + fetchPx(px, 0, -1) + fetchPx(px, 0, 1));
+    float dMain = 0.5 * (fetchPx(px, -1, -1) + fetchPx(px, 1, 1));
+    float dAnti = 0.5 * (fetchPx(px,  1, -1) + fetchPx(px, -1, 1));
+    if ((sy ^ sx) == 1) {
+      r = dMain; b = dAnti;
+    } else {
+      r = dAnti; b = dMain;
+    }
+  } else if (!syEven && !sxEven) {
+    // Case C: G native
+    g = c;
+    ir = 0.5 * (fetchPx(px, 0, -1) + fetchPx(px, 0, 1));
+    float rLt = 0.25 * (2.0 * fetchPx(px, -1, 0) + fetchPx(px,  1, -2) + fetchPx(px,  1, 2));
+    float rRt = 0.25 * (2.0 * fetchPx(px,  1, 0) + fetchPx(px, -1, -2) + fetchPx(px, -1, 2));
+    if (sy != sx) {
+      r = rLt; b = rRt;
+    } else {
+      r = rRt; b = rLt;
+    }
+  } else {
+    // Cases D & E: R native ((sy^sx)==3) or B native ((sy^sx)==1)
+    g = 0.25 * (fetchPx(px, -1, 0) + fetchPx(px, 1, 0) + fetchPx(px, 0, -1) + fetchPx(px, 0, 1));
+    ir = 0.25 * (fetchPx(px, -1, -1) + fetchPx(px, 1, -1) + fetchPx(px, -1, 1) + fetchPx(px, 1, 1));
+    float opp = 0.25 * (fetchPx(px, -2, 0) + fetchPx(px, 2, 0) + fetchPx(px, 0, -2) + fetchPx(px, 0, 2));
+    if ((sy ^ sx) == 3) {
+      r = c; b = opp;
+    } else {
+      r = opp; b = c;
+    }
+  }
+
+  float irSub = ir * u_irWeight;
+  fragColor = vec4(
+    applyGamma(r - irSub),
+    applyGamma(g - irSub),
+    applyGamma(b - irSub),
+    1.0
+  );
+}
+`;
+
+const FRAG_PASSTHROUGH_SRC = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  fragColor = texture(u_tex, v_uv);
+}
+`;
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string
+): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) {
+    throw new Error("Failed to create WebGL2 shader");
+  }
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(shader) ?? "unknown shader error";
+    gl.deleteShader(shader);
+    throw new Error(`WebGL2 shader compile error: ${info}`);
+  }
+  return shader;
+}
+
+function createProgram(
+  gl: WebGL2RenderingContext,
+  vertSrc: string,
+  fragSrc: string
+): WebGLProgram {
+  const vert = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+  const frag = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vert);
+    gl.deleteShader(frag);
+    throw new Error("Failed to create WebGL2 program");
+  }
+  gl.attachShader(prog, vert);
+  gl.attachShader(prog, frag);
+  gl.linkProgram(prog);
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog) ?? "unknown link error";
+    gl.deleteProgram(prog);
+    throw new Error(`WebGL2 program link error: ${info}`);
+  }
+  return prog;
+}
+
+function gammaModeToInt(mode: DemosaicGammaMode): number {
+  switch (mode) {
+    case "sqrt":
+      return 0;
+    case "srgb":
+      return 1;
+    case "linear":
+      return 2;
+  }
+}
+
+/**
+ * Hardware-accelerated WebGL2 renderer for Loupe Strategy B `VD16GZ` raw-CFA
+ * preview frames (with Canvas2D fallback for pre-demosaiced `rgba8` or standard JPEGs).
+ */
+export class StrategyBDemosaicRenderer {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly gl: WebGL2RenderingContext | null;
+  private readonly ctx2d: CanvasRenderingContext2D | null;
+  private rawProgram: WebGLProgram | null = null;
+  private passProgram: WebGLProgram | null = null;
+  private texture: WebGLTexture | null = null;
+  private vao: WebGLVertexArrayObject | null = null;
+  private options: Required<DemosaicRenderOptions>;
+
+  constructor(canvas: HTMLCanvasElement, options?: DemosaicRenderOptions) {
+    this.canvas = canvas;
+    this.options = {
+      originX: options?.originX ?? 0,
+      originY: options?.originY ?? 2,
+      irSubtractWeight: options?.irSubtractWeight ?? 0.375,
+      gammaMode: options?.gammaMode ?? "sqrt",
+    };
+
+    const gl = canvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+    });
+    if (gl) {
+      this.gl = gl;
+      this.ctx2d = null;
+      this.rawProgram = createProgram(gl, VERT_SRC, FRAG_RAW_CFA_SRC);
+      this.passProgram = createProgram(gl, VERT_SRC, FRAG_PASSTHROUGH_SRC);
+      this.texture = gl.createTexture();
+      this.vao = gl.createVertexArray();
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    } else {
+      this.gl = null;
+      this.ctx2d = canvas.getContext("2d");
+    }
+  }
+
+  public setOptions(options: DemosaicRenderOptions): void {
+    this.options = { ...this.options, ...options };
+  }
+
+  public get usesWebGL2(): boolean {
+    return this.gl !== null;
+  }
+
+  public async renderFrame(frame: PreviewFramePacket): Promise<void> {
+    if (frame.encoding === "rgba8") {
+      this.renderRgba(frame.payload, frame.width, frame.height);
+      return;
+    }
+
+    const blob = new Blob([frame.payload], { type: "image/jpeg" });
+    const bitmap = await createImageBitmap(blob, {
+      colorSpaceConversion: "none",
+      premultiplyAlpha: "none",
+    });
+    try {
+      this.renderBitmap(bitmap, frame.isRawCfa);
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  public renderBitmap(bitmap: ImageBitmap, isRawCfa: boolean): void {
+    if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
+      this.canvas.width = bitmap.width;
+      this.canvas.height = bitmap.height;
+    }
+
+    if (this.gl && this.texture && this.vao && this.rawProgram && this.passProgram) {
+      const gl = this.gl;
+      gl.viewport(0, 0, bitmap.width, bitmap.height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        bitmap
+      );
+
+      if (isRawCfa) {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.useProgram(this.rawProgram);
+        gl.uniform1i(gl.getUniformLocation(this.rawProgram, "u_tex"), 0);
+        gl.uniform2i(
+          gl.getUniformLocation(this.rawProgram, "u_size"),
+          bitmap.width,
+          bitmap.height
+        );
+        gl.uniform2i(
+          gl.getUniformLocation(this.rawProgram, "u_origin"),
+          this.options.originX,
+          this.options.originY
+        );
+        gl.uniform1f(
+          gl.getUniformLocation(this.rawProgram, "u_irWeight"),
+          this.options.irSubtractWeight
+        );
+        gl.uniform1i(
+          gl.getUniformLocation(this.rawProgram, "u_gammaMode"),
+          gammaModeToInt(this.options.gammaMode)
+        );
+      } else {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.useProgram(this.passProgram);
+        gl.uniform1i(gl.getUniformLocation(this.passProgram, "u_tex"), 0);
+      }
+
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    if (this.ctx2d) {
+      this.ctx2d.drawImage(bitmap, 0, 0);
+    }
+  }
+
+  public renderRgba(
+    rgba: Uint8Array<ArrayBuffer>,
+    width: number,
+    height: number
+  ): void {
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+
+    if (this.gl && this.texture && this.vao && this.passProgram) {
+      const gl = this.gl;
+      gl.viewport(0, 0, width, height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        width,
+        height,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        rgba
+      );
+      gl.useProgram(this.passProgram);
+      gl.uniform1i(gl.getUniformLocation(this.passProgram, "u_tex"), 0);
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    if (this.ctx2d) {
+      const clamped = new Uint8ClampedArray(
+        rgba.buffer,
+        rgba.byteOffset,
+        width * height * 4
+      );
+      const imageData = new ImageData(clamped, width, height);
+      this.ctx2d.putImageData(imageData, 0, 0);
+    }
+  }
+
+  public dispose(): void {
+    if (this.gl) {
+      if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.vao) this.gl.deleteVertexArray(this.vao);
+      if (this.rawProgram) this.gl.deleteProgram(this.rawProgram);
+      if (this.passProgram) this.gl.deleteProgram(this.passProgram);
+      this.texture = null;
+      this.vao = null;
+      this.rawProgram = null;
+      this.passProgram = null;
+    }
+  }
+}
