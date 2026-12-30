@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PKT_FLAG_RAW_CFA,
+  type AlignmentEstimate,
   type BodySiteSummary,
   type BurstCaptureSummary,
   type BurstReceivedEvent,
@@ -15,7 +16,11 @@ import {
   type DeviceSessionStateEvent,
   type DeviceStatusEvent,
   type DeviceTelemetryEvent,
+  type GuidanceConfigState,
+  type GuidanceScanCandidate,
+  type LocalAnalysisSummary,
   type LocalCaptureEntry,
+  type LongitudinalComparisonView,
   type PreviewFramePacket,
   type ServerCapabilities,
   type UserSummary,
@@ -159,6 +164,7 @@ export interface DeviceEventHandlers {
   onConfigUpdated?: (config: DeviceConfig) => void;
   onStatus?: (status: DeviceStatusEvent) => void;
   onBurstReceived?: (burst: BurstReceivedEvent) => void;
+  onGuidanceUpdate?: (estimate: AlignmentEstimate) => void;
   onError?: (message: string) => void;
 }
 
@@ -188,6 +194,7 @@ export async function subscribeDeviceEvents(
     register<DeviceConfig>("device-config-updated", handlers.onConfigUpdated),
     register<DeviceStatusEvent>("device-status", handlers.onStatus),
     register<BurstReceivedEvent>("burst-received", handlers.onBurstReceived),
+    register<AlignmentEstimate>("guidance-update", handlers.onGuidanceUpdate),
     register<string>("device-error", handlers.onError),
   ]);
 
@@ -523,6 +530,93 @@ export async function getResultArtifactUrl(
   }
   const blob = await res.blob();
   return URL.createObjectURL(blob);
+}
+
+// ============================================================================
+// Opt-In Guided Re-Scan (SE(2) Registration)
+// ============================================================================
+
+export async function listGuidanceCandidates(
+  directory?: string
+): Promise<GuidanceScanCandidate[]> {
+  if (isTauriRuntime()) {
+    return invoke<GuidanceScanCandidate[]>("list_guidance_candidates", {
+      directory: directory?.trim() || null,
+    });
+  }
+  return [];
+}
+
+export async function setGuidanceConfig(
+  enabled: boolean,
+  referencePaths: string[],
+  directory?: string
+): Promise<GuidanceConfigState> {
+  if (isTauriRuntime()) {
+    return invoke<GuidanceConfigState>("set_guidance_config", {
+      enabled,
+      referencePaths,
+      directory: directory?.trim() || null,
+    });
+  }
+  return {
+    enabled: false,
+    selected_paths: [],
+    loaded_count: 0,
+    references: [],
+  };
+}
+
+export async function getGuidanceGhostPreview(
+  scanId: string
+): Promise<PreviewFramePacket> {
+  if (!isTauriRuntime()) {
+    throw new Error("Guidance ghost preview requires the Tauri runtime.");
+  }
+  const buf = await invoke<ArrayBuffer>("get_guidance_ghost_preview", {
+    scanId,
+  });
+  return parseLpfrFrame(buf);
+}
+
+// ============================================================================
+// Offline On-Client 12-Frame Skin Analysis & Longitudinal Comparison
+// ============================================================================
+
+export async function analyzeLocalCapture(
+  path: string
+): Promise<LocalAnalysisSummary> {
+  if (!isTauriRuntime()) {
+    throw new Error("Offline 12-frame analysis requires the Tauri runtime.");
+  }
+  return invoke<LocalAnalysisSummary>("analyze_local_capture", { path });
+}
+
+export async function getLocalAnalysisMapUrl(
+  analysisId: string,
+  mapName: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Offline analysis maps require the Tauri runtime.");
+  }
+  const buf = await invoke<ArrayBuffer>("get_local_analysis_map", {
+    analysisId,
+    mapName,
+  });
+  return URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+}
+
+export async function compareLocalCaptures(
+  baselinePath: string,
+  followupPath: string
+): Promise<LongitudinalComparisonView> {
+  if (!isTauriRuntime()) {
+    throw new Error("Longitudinal comparison requires the Tauri runtime.");
+  }
+  return invoke<LongitudinalComparisonView>("compare_local_captures", {
+    baselinePath,
+    followupPath,
+  });
 }
 
 export const SAMPLE_LOCAL_CAPTURES: LocalCaptureEntry[] = [

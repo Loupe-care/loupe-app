@@ -262,3 +262,75 @@ export type DeviceSessionStateEvent =
   | { Connected: "Usb" | "Wifi" };
 
 export type AppTab = "scan" | "auth" | "devices" | "captures" | "settings";
+
+export interface GuidanceScanCandidate {
+  id: string;
+  filename: string;
+  path: string;
+  kind: "loupe" | "burst";
+  timestamp: string | null;
+  size_bytes: number;
+}
+
+export interface GuidanceConfigState {
+  enabled: boolean;
+  selected_paths: string[];
+  loaded_count: number;
+  references: GuidanceScanCandidate[];
+}
+
+export interface AlignmentEstimate {
+  matched_scan_id: string;
+  matched_label: string;
+  state: "searching" | "near" | "aligning" | "locked";
+  dx_mm: number;
+  dy_mm: number;
+  dtheta_deg: number;
+  dx_px: number;
+  dy_px: number;
+  ncc: number;
+  inliers: number;
+  confidence: number;
+  overlap_pct: number;
+  sharpness: number;
+  method: string;
+  elapsed_ms: number;
+}
+
+export interface CosmeticScores {
+  pigmentation: number;
+  redness: number;
+  texture_pores: number;
+  fluorescence: number;
+  shine: number;
+  hydration: number | null;
+}
+
+export interface LocalAnalysisSummary {
+  analysis_id: string;
+  source_path: string;
+  width: number;
+  height: number;
+  frame_count: number;
+  metrics: Record<string, number>;
+  flags: Record<string, boolean>;
+  scores: CosmeticScores;
+  map_names: string[];
+  elapsed_ms: number;
+}
+
+export interface MetricDelta {
+  key: string;
+  baseline: number;
+  followup: number;
+  delta: number;
+  delta_pct: number | null;
+}
+
+export interface LongitudinalComparisonView {
+  comparison_id: string;
+  alignment: AlignmentEstimate;
+  width: number;
+  height: number;
+  deltas: MetricDelta[];
+}

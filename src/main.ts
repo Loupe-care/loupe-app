@@ -1,22 +1,28 @@
 import "./styles.css";
 import {
+  analyzeLocalCapture,
   authLogin,
   authLogout,
   authRegister,
+  compareLocalCaptures,
   connectDevice,
   createBodySite,
   disconnectDevice,
   discoverServer,
   getCaptureResults,
   getCloudSession,
+  getGuidanceGhostPreview,
+  getLocalAnalysisMapUrl,
   getResultArtifactUrl,
   isTauriRuntime,
   listBodySites,
   listCloudCaptures,
   listCloudDevices,
+  listGuidanceCandidates,
   listLocalCaptures,
   SAMPLE_LOCAL_CAPTURES,
   setDeviceConfig,
+  setGuidanceConfig,
   subscribeDeviceEvents,
   triggerBurstCapture,
   unlinkCloudDevice,
@@ -47,6 +53,7 @@ import {
   PREVIEW_RES_FULL_1120,
   WIRE_XPORT_USB,
   WIRE_XPORT_WIFI,
+  type AlignmentEstimate,
   type AppTab,
   type BodySiteSummary,
   type BurstCaptureSummary,
@@ -58,7 +65,10 @@ import {
   type DeviceHelloAck,
   type DeviceStatusEvent,
   type DeviceTelemetryEvent,
+  type GuidanceScanCandidate,
+  type LocalAnalysisSummary,
   type LocalCaptureEntry,
+  type LongitudinalComparisonView,
   type PreviewFramePacket,
   type ServerCapabilities,
   type ServerProfile,
@@ -103,6 +113,13 @@ interface ScanState {
   frameBytes: number;
   totalFrames: number;
   syntheticActive: boolean;
+  guidanceEnabled: boolean;
+  guidanceCandidates: GuidanceScanCandidate[];
+  guidanceSelectedPaths: string[];
+  guidanceOpacity: number;
+  guidanceAutoCapture: boolean;
+  guidanceBusy: boolean;
+  guidanceEstimate: AlignmentEstimate | null;
 }
 
 type ThemeMode = "auto" | "light" | "dark";
@@ -156,6 +173,19 @@ interface AppState {
   uploadingPath: string | null;
   captures: LocalCaptureEntry[];
   capturesDir: string;
+  localAnalysis: LocalAnalysisSummary | null;
+  localAnalysisMaps: Record<string, string>;
+  localAnalysisActiveMap: string;
+  localAnalysisBusy: boolean;
+  localAnalysisError: string | null;
+  compareBaselinePath: string;
+  compareFollowupPath: string;
+  compareResult: LongitudinalComparisonView | null;
+  compareBaselineUrl: string | null;
+  compareFollowupUrl: string | null;
+  compareSwipePct: number;
+  compareBusy: boolean;
+  compareError: string | null;
   verifyPathInput: string;
   verifyResult: VerificationReport | null;
   verifyError: string | null;
@@ -194,6 +224,19 @@ const state: AppState = {
   uploadingPath: null,
   captures: [...SAMPLE_LOCAL_CAPTURES],
   capturesDir: "~/Loupe/captures",
+  localAnalysis: null,
+  localAnalysisMaps: {},
+  localAnalysisActiveMap: "xpol_rgb",
+  localAnalysisBusy: false,
+  localAnalysisError: null,
+  compareBaselinePath: "",
+  compareFollowupPath: "",
+  compareResult: null,
+  compareBaselineUrl: null,
+  compareFollowupUrl: null,
+  compareSwipePct: 50,
+  compareBusy: false,
+  compareError: null,
   verifyPathInput: "",
   verifyResult: null,
   verifyError: null,
@@ -231,11 +274,20 @@ const state: AppState = {
     frameBytes: 0,
     totalFrames: 0,
     syntheticActive: false,
+    guidanceEnabled: false,
+    guidanceCandidates: [],
+    guidanceSelectedPaths: [],
+    guidanceOpacity: 0.25,
+    guidanceAutoCapture: false,
+    guidanceBusy: false,
+    guidanceEstimate: null,
   },
 };
 
 let renderer: StrategyBDemosaicRenderer | null = null;
 let unlistenDeviceEvents: (() => void) | null = null;
+let ghostBitmapCache = new Map<string, HTMLCanvasElement>();
+let autoCaptureCooldownMs = 0;
 let frameBusy = false;
 let fpsWindowFrames = 0;
 let fpsWindowStart = performance.now();
@@ -431,7 +483,16 @@ function updateBurstDom(): void {
       <div class="alert ${b.crc_ok ? "ok" : "err"}">
         <strong>Burst #${b.burst_id}</strong> · ${b.num_frames}× ${b.width}×${b.height} · ${formatBytes(b.payload_bytes)} · CRC ${b.crc_ok ? "PASS" : "FAIL"}
         <div class="mono" style="margin-top:4px;opacity:0.85;">${escapeHtml(b.saved_path)}</div>
+        ${
+          isTauriRuntime()
+            ? `<button id="btn-analyze-last-burst" class="btn secondary compact" type="button" style="margin-top:8px;">Analyze Burst Locally</button>`
+            : ""
+        }
       </div>`;
+    document.querySelector("#btn-analyze-last-burst")?.addEventListener("click", () => {
+      state.tab = "captures";
+      void handleAnalyzeLocalPath(b.saved_path);
+    });
     return;
   }
   if (s.lastBurstEvent) {
@@ -529,6 +590,21 @@ async function ensureEventSubscription(): Promise<void> {
     onBurstReceived: (burst) => {
       state.scan.lastBurstEvent = burst;
       updateBurstDom();
+    },
+    onGuidanceUpdate: (est) => {
+      state.scan.guidanceEstimate = est;
+      updateGuidanceHud();
+      if (
+        state.scan.guidanceEnabled &&
+        state.scan.guidanceAutoCapture &&
+        est.state === "locked" &&
+        state.scan.connection === "connected" &&
+        !state.scan.burstInProgress &&
+        performance.now() > autoCaptureCooldownMs
+      ) {
+        autoCaptureCooldownMs = performance.now() + 8000;
+        void handleCaptureBurst();
+      }
     },
     onError: (msg) => {
       state.scan.error = msg;
@@ -725,6 +801,141 @@ async function loadSyntheticStrategyBPattern(): Promise<void> {
   updateScanHud();
 }
 
+async function handleRefreshGuidanceCandidates(): Promise<void> {
+  try {
+    state.scan.guidanceCandidates = await listGuidanceCandidates(state.capturesDir);
+    if (
+      state.scan.guidanceSelectedPaths.length === 0 &&
+      state.scan.guidanceCandidates.length > 0
+    ) {
+      state.scan.guidanceSelectedPaths = [state.scan.guidanceCandidates[0].path];
+    }
+  } catch {
+    // ignore scan listing errors
+  }
+}
+
+async function loadGhostCanvas(scanId: string): Promise<void> {
+  if (ghostBitmapCache.has(scanId)) return;
+  try {
+    const pkt = await getGuidanceGhostPreview(scanId);
+    if (pkt.encoding !== "rgba8" || pkt.width <= 0 || pkt.height <= 0) return;
+    const c = document.createElement("canvas");
+    c.width = pkt.width;
+    c.height = pkt.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const img = ctx.createImageData(pkt.width, pkt.height);
+    img.data.set(pkt.payload.subarray(0, pkt.width * pkt.height * 4));
+    ctx.putImageData(img, 0, 0);
+    ghostBitmapCache.set(scanId, c);
+  } catch {
+    // ignore ghost preview fetch error
+  }
+}
+
+async function handleSetGuidanceEnabled(enabled: boolean): Promise<void> {
+  state.scan.guidanceBusy = true;
+  state.scan.guidanceEstimate = null;
+  render();
+  try {
+    if (enabled) {
+      await handleRefreshGuidanceCandidates();
+      const paths =
+        state.scan.guidanceSelectedPaths.length > 0
+          ? state.scan.guidanceSelectedPaths
+          : state.scan.guidanceCandidates.slice(0, 1).map((c) => c.path);
+      const cfg = await setGuidanceConfig(true, paths, state.capturesDir);
+      state.scan.guidanceEnabled = cfg.enabled;
+      state.scan.guidanceSelectedPaths = cfg.selected_paths;
+      for (const p of cfg.selected_paths) {
+        await loadGhostCanvas(p);
+      }
+      if (!cfg.enabled) {
+        state.scan.statusKind = "warn";
+        state.scan.statusNote = "No previous .loupe or burst_*.bin scans found for guidance.";
+      }
+    } else {
+      await setGuidanceConfig(false, [], state.capturesDir);
+      state.scan.guidanceEnabled = false;
+      state.scan.guidanceEstimate = null;
+      ghostBitmapCache.clear();
+    }
+  } catch (err) {
+    state.scan.guidanceEnabled = false;
+    state.scan.error = err instanceof Error ? err.message : "Failed to update guidance.";
+  } finally {
+    state.scan.guidanceBusy = false;
+    render();
+    updateGuidanceHud();
+  }
+}
+
+function updateGuidanceHud(): void {
+  const ghost = document.querySelector<HTMLCanvasElement>("#ghost-canvas");
+  const hud = document.querySelector<HTMLDivElement>("#guidance-hud");
+  const s = state.scan;
+  if (!ghost || !hud) return;
+
+  if (!s.guidanceEnabled) {
+    ghost.classList.add("hidden");
+    hud.classList.add("hidden");
+    return;
+  }
+
+  const est = s.guidanceEstimate;
+  hud.classList.remove("hidden");
+
+  if (!est) {
+    ghost.classList.add("hidden");
+    hud.dataset.state = "searching";
+    hud.innerHTML = `<span class="guide-ring"></span><span>Searching reference…</span>`;
+    return;
+  }
+
+  hud.dataset.state = est.state;
+  const distMm = Math.hypot(est.dx_mm, est.dy_mm);
+  const hArrow = est.dx_mm > 0.3 ? "→" : est.dx_mm < -0.3 ? "←" : "•";
+  const vArrow = est.dy_mm > 0.3 ? "↓" : est.dy_mm < -0.3 ? "↑" : "•";
+  const rArrow = est.dtheta_deg > 1.0 ? "↻" : est.dtheta_deg < -1.0 ? "↺" : "•";
+  const title =
+    est.state === "locked"
+      ? "LOCKED"
+      : est.state === "aligning"
+        ? "ALIGNING"
+        : est.state === "near"
+          ? "NEAR"
+          : "SEARCHING";
+
+  hud.innerHTML = `
+    <span class="guide-ring"></span>
+    <span class="guide-state">${title}</span>
+    <span class="guide-vec">${hArrow} ${Math.abs(est.dx_mm).toFixed(1)} mm · ${vArrow} ${Math.abs(est.dy_mm).toFixed(1)} mm · ${rArrow} ${Math.abs(est.dtheta_deg).toFixed(0)}°</span>
+    <span class="guide-meta">${escapeHtml(est.matched_label)} · NCC ${est.ncc.toFixed(2)} · Δ${distMm.toFixed(1)} mm</span>
+  `;
+
+  // Render warped reference ghost onto overlay canvas
+  const refCanvas = ghostBitmapCache.get(est.matched_scan_id);
+  const ctx = ghost.getContext("2d");
+  if (refCanvas && ctx && est.state !== "searching") {
+    ghost.classList.remove("hidden");
+    ghost.style.opacity = String(s.guidanceOpacity);
+    ctx.clearRect(0, 0, ghost.width, ghost.height);
+    const sx = ghost.width / refCanvas.width;
+    const sy = ghost.height / refCanvas.height;
+    const cx = ghost.width * 0.5;
+    const cy = ghost.height * 0.5;
+    ctx.save();
+    ctx.translate(cx + est.dx_px * sx, cy + est.dy_px * sy);
+    ctx.rotate((est.dtheta_deg * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+    ctx.drawImage(refCanvas, 0, 0, ghost.width, ghost.height);
+    ctx.restore();
+  } else {
+    ghost.classList.add("hidden");
+  }
+}
+
 async function handleDiscoverServer(url: string): Promise<void> {
   state.profile.serverUrl = url.trim();
   state.discoveryError = null;
@@ -743,9 +954,126 @@ async function handleDiscoverServer(url: string): Promise<void> {
   render();
 }
 
+function revokeLocalAnalysisUrls(): void {
+  for (const url of Object.values(state.localAnalysisMaps)) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+  state.localAnalysisMaps = {};
+}
+
+function revokeCompareUrls(): void {
+  if (state.compareBaselineUrl) {
+    try {
+      URL.revokeObjectURL(state.compareBaselineUrl);
+    } catch {
+      // ignore
+    }
+    state.compareBaselineUrl = null;
+  }
+  if (state.compareFollowupUrl) {
+    try {
+      URL.revokeObjectURL(state.compareFollowupUrl);
+    } catch {
+      // ignore
+    }
+    state.compareFollowupUrl = null;
+  }
+}
+
+async function handleAnalyzeLocalPath(path: string): Promise<void> {
+  revokeLocalAnalysisUrls();
+  state.localAnalysisBusy = true;
+  state.localAnalysisError = null;
+  render();
+  try {
+    const summary = await analyzeLocalCapture(path);
+    state.localAnalysis = summary;
+    state.localAnalysisActiveMap = summary.map_names.includes("xpol_rgb")
+      ? "xpol_rgb"
+      : summary.map_names[0] || "";
+    const urls: Record<string, string> = {};
+    await Promise.all(
+      summary.map_names.map((name) =>
+        getLocalAnalysisMapUrl(summary.analysis_id, name)
+          .then((u) => {
+            urls[name] = u;
+          })
+          .catch(() => {})
+      )
+    );
+    state.localAnalysisMaps = urls;
+    state.statusBanner = `Analyzed ${summary.frame_count} frames locally in ${summary.elapsed_ms.toFixed(0)} ms.`;
+  } catch (err) {
+    state.localAnalysisError = err instanceof Error ? err.message : "Local analysis failed.";
+  } finally {
+    state.localAnalysisBusy = false;
+    render();
+  }
+}
+
+async function handleCompareLocalScans(): Promise<void> {
+  if (!state.compareBaselinePath || !state.compareFollowupPath) return;
+  revokeCompareUrls();
+  state.compareBusy = true;
+  state.compareError = null;
+  render();
+  try {
+    const res = await compareLocalCaptures(
+      state.compareBaselinePath,
+      state.compareFollowupPath
+    );
+    state.compareResult = res;
+    const [bUrl, fUrl] = await Promise.all([
+      getLocalAnalysisMapUrl(res.comparison_id, "baseline_xpol"),
+      getLocalAnalysisMapUrl(res.comparison_id, "followup_aligned_xpol"),
+    ]);
+    state.compareBaselineUrl = bUrl;
+    state.compareFollowupUrl = fUrl;
+    state.compareSwipePct = 50;
+  } catch (err) {
+    state.compareError = err instanceof Error ? err.message : "Comparison failed.";
+  } finally {
+    state.compareBusy = false;
+    render();
+  }
+}
+
+function localMapLabel(name: string): string {
+  switch (name) {
+    case "xpol_rgb":
+      return "Cross-Pol";
+    case "melanin_map":
+      return "Melanin";
+    case "erythema_map":
+      return "Redness";
+    case "fluorescence_405nm":
+      return "Porphyrin";
+    case "normal_map":
+      return "Normals";
+    case "relief_map":
+      return "3D Relief";
+    case "specular":
+      return "Shine";
+    default:
+      return name.replaceAll("_", " ");
+  }
+}
+
 async function handleRefreshCaptures(): Promise<void> {
   try {
     state.captures = await listLocalCaptures(state.capturesDir);
+    await handleRefreshGuidanceCandidates();
+    if (!state.compareBaselinePath && state.scan.guidanceCandidates.length > 0) {
+      state.compareBaselinePath =
+        state.scan.guidanceCandidates[Math.min(1, state.scan.guidanceCandidates.length - 1)].path;
+    }
+    if (!state.compareFollowupPath && state.scan.guidanceCandidates.length > 0) {
+      state.compareFollowupPath = state.scan.guidanceCandidates[0].path;
+    }
     state.statusBanner = `Loaded ${state.captures.length} local .loupe archive(s).`;
   } catch (err) {
     state.statusBanner =
@@ -1168,6 +1496,9 @@ function renderScanView(): string {
 
         <div class="viewport-stage">
           <canvas id="preview-canvas" width="560" height="680"></canvas>
+          <canvas id="ghost-canvas" class="ghost-canvas ${s.guidanceEnabled ? "" : "hidden"}" width="272" height="336"></canvas>
+
+          <div id="guidance-hud" class="guidance-hud ${s.guidanceEnabled ? "" : "hidden"}" data-state="searching"></div>
 
           <div id="viewport-reticle" class="viewport-reticle ${s.hasFrame && s.showReticle ? "" : "hidden"}">
             <div class="reticle-ring"></div>
@@ -1243,6 +1574,49 @@ function renderScanView(): string {
             Capture 12-Frame RAW10 Burst
           </button>
           <div id="burst-status-box"></div>
+        </section>
+
+        <!-- Opt-In Guided Re-Scan -->
+        <section class="card stack-sm">
+          <h3>Guided Re-Scan</h3>
+          <label class="checkbox-row">
+            <span>Compare with previous scan(s)</span>
+            <input id="chk-guidance-en" type="checkbox" ${s.guidanceEnabled ? "checked" : ""} ${!tauri || s.guidanceBusy ? "disabled" : ""} />
+          </label>
+          ${
+            s.guidanceEnabled
+              ? `
+            <div class="guidance-ref-list">
+              ${
+                s.guidanceCandidates.length === 0
+                  ? `<div class="muted">No saved scans found in ${escapeHtml(state.capturesDir)}.</div>`
+                  : s.guidanceCandidates
+                      .slice(0, 8)
+                      .map(
+                        (c, idx) => `
+                <label class="checkbox-row guidance-ref-item">
+                  <span class="mono">${escapeHtml(c.filename)}${idx === 0 ? " (latest)" : ""}</span>
+                  <input type="checkbox" data-guide-ref="${escapeHtml(c.path)}" ${s.guidanceSelectedPaths.includes(c.path) ? "checked" : ""} />
+                </label>
+              `
+                      )
+                      .join("")
+              }
+            </div>
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="slider-ghost-opacity">Ghost Opacity</label>
+                <span id="val-ghost-opacity" class="val">${Math.round(s.guidanceOpacity * 100)}%</span>
+              </div>
+              <input id="slider-ghost-opacity" type="range" min="0" max="0.6" step="0.05" value="${s.guidanceOpacity}" />
+            </div>
+            <label class="checkbox-row">
+              <span>Auto-capture when locked</span>
+              <input id="chk-guidance-autocap" type="checkbox" ${s.guidanceAutoCapture ? "checked" : ""} />
+            </label>
+          `
+              : `<div class="muted">${tauri ? "Opt-in SE(2) area matcher (defaults to latest scan)." : "Available in Tauri desktop/mobile runtime."}</div>`
+          }
         </section>
 
         <!-- Live Optics Config -->
@@ -1651,6 +2025,11 @@ function renderCapturesView(): string {
                   <div class="row">
                     ${status}
                     ${
+                      isTauriRuntime()
+                        ? `<button class="btn secondary compact" type="button" data-analyze-local="${escapeHtml(c.path)}" ${state.localAnalysisBusy ? "disabled" : ""}>Analyze Locally</button>`
+                        : ""
+                    }
+                    ${
                       canCloud && c.verified
                         ? `<button class="btn compact" type="button" data-upload-capture="${escapeHtml(c.path)}" ${isUploading ? "disabled" : ""}>
                             ${isUploading ? "Uploading..." : "Upload to Server"}
@@ -1693,6 +2072,155 @@ function renderCapturesView(): string {
           })
           .join("")}
       </div>
+    </section>
+
+    <section class="card">
+      <div class="item-header" style="margin-bottom: 10px;">
+        <div>
+          <h3>Offline Cosmetic Skin Analysis</h3>
+          <div class="muted">12-frame radiometric engine (Mexameter 850/660, 525/590/660 unmixing, 405 nm fluorescence, near-field PS &amp; relief) running locally in Rust.</div>
+        </div>
+        ${
+          state.localAnalysis
+            ? `<span class="tag ok">${state.localAnalysis.frame_count}f · ${state.localAnalysis.elapsed_ms.toFixed(0)} ms</span>`
+            : `<span class="tag">Zero Cloud</span>`
+        }
+      </div>
+
+      ${state.localAnalysisError ? `<div class="alert err">${escapeHtml(state.localAnalysisError)}</div>` : ""}
+      ${
+        state.localAnalysisBusy
+          ? `<p class="muted">Running 12-frame reconstruction &amp; FFT Poisson height map…</p>`
+          : !state.localAnalysis
+            ? `<p class="muted">Click <strong>Analyze Locally</strong> on any saved <code>.loupe</code> or <code>LPB1</code> burst file.</p>`
+            : (() => {
+                const a = state.localAnalysis;
+                const activeUrl = state.localAnalysisMaps[state.localAnalysisActiveMap];
+                const scoreRows: Array<[string, number | null]> = [
+                  ["Pigmentation", a.scores.pigmentation],
+                  ["Redness", a.scores.redness],
+                  ["Texture & Pores", a.scores.texture_pores],
+                  ["Fluorescence", a.scores.fluorescence],
+                  ["Shine Control", a.scores.shine],
+                  ["Hydration", a.scores.hydration],
+                ];
+                return `
+                  <div class="analysis-layout">
+                    <div>
+                      <div class="row" style="margin-bottom: 8px;">
+                        ${a.map_names
+                          .map(
+                            (mn) =>
+                              `<button type="button" class="btn compact ${mn === state.localAnalysisActiveMap ? "" : "secondary"}" data-local-map="${escapeHtml(mn)}">${escapeHtml(localMapLabel(mn))}</button>`
+                          )
+                          .join("")}
+                      </div>
+                      <div class="analysis-viewport">
+                        ${
+                          activeUrl
+                            ? `<img src="${escapeHtml(activeUrl)}" alt="${escapeHtml(localMapLabel(state.localAnalysisActiveMap))}" />`
+                            : `<div class="muted">Select a map…</div>`
+                        }
+                      </div>
+                    </div>
+                    <div class="stack-sm">
+                      <div class="score-list">
+                        ${scoreRows
+                          .filter(([, v]) => v !== null)
+                          .map(
+                            ([lbl, val]) => `
+                          <div class="score-row">
+                            <div class="score-head"><span>${escapeHtml(lbl)}</span><span class="mono">${(val ?? 0).toFixed(0)} / 100</span></div>
+                            <div class="score-bar"><div class="score-fill" style="width:${Math.max(0, Math.min(100, val ?? 0)).toFixed(1)}%"></div></div>
+                          </div>
+                        `
+                          )
+                          .join("")}
+                      </div>
+                      <div class="row">
+                        ${Object.entries(a.flags)
+                          .map(
+                            ([k, v]) =>
+                              `<span class="tag ${
+                                k === "dark_seal_ok" ? (v ? "ok" : "err") : v ? "warn" : "ok"
+                              }">${escapeHtml(k.replaceAll("_", " "))}: ${v ? "YES" : "NO"}</span>`
+                          )
+                          .join("")}
+                      </div>
+                      <div class="kv-grid">
+                        ${Object.entries(a.metrics)
+                          .map(
+                            ([k, v]) =>
+                              `<div><span class="k">${escapeHtml(k)}</span><span class="v">${Number.isFinite(v) ? v.toFixed(3) : String(v)}</span></div>`
+                          )
+                          .join("")}
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })()
+      }
+    </section>
+
+    <section class="card">
+      <h3>Longitudinal Compare (Swipe Curtain)</h3>
+      <p class="subtitle">Aligns a follow-up scan onto a baseline scan with SE(2) registration and reports cosmetic appearance deltas.</p>
+      ${
+        state.scan.guidanceCandidates.length < 2
+          ? `<p class="muted">${isTauriRuntime() ? "Save at least 2 local .loupe or burst_*.bin scans to compare side-by-side." : "Available in the Tauri desktop/mobile runtime."}</p>`
+          : `
+        <div class="row" style="margin-bottom: 10px;">
+          <select id="cmp-baseline-select" style="flex:1;min-width:180px;">
+            ${state.scan.guidanceCandidates
+              .map(
+                (c) =>
+                  `<option value="${escapeHtml(c.path)}" ${c.path === state.compareBaselinePath ? "selected" : ""}>Baseline: ${escapeHtml(c.filename)}</option>`
+              )
+              .join("")}
+          </select>
+          <select id="cmp-followup-select" style="flex:1;min-width:180px;">
+            ${state.scan.guidanceCandidates
+              .map(
+                (c) =>
+                  `<option value="${escapeHtml(c.path)}" ${c.path === state.compareFollowupPath ? "selected" : ""}>Follow-Up: ${escapeHtml(c.filename)}</option>`
+              )
+              .join("")}
+          </select>
+          <button id="btn-compare-local" class="btn compact" type="button" ${state.compareBusy ? "disabled" : ""}>
+            ${state.compareBusy ? "Aligning…" : "Compare Aligned"}
+          </button>
+        </div>
+      `
+      }
+      ${state.compareError ? `<div class="alert err">${escapeHtml(state.compareError)}</div>` : ""}
+      ${
+        state.compareResult && state.compareBaselineUrl && state.compareFollowupUrl
+          ? `
+        <div class="row" style="margin-bottom: 10px;">
+          <span class="tag ${state.compareResult.alignment.state === "locked" ? "ok" : "warn"}">${escapeHtml(state.compareResult.alignment.state.toUpperCase())}</span>
+          <span class="mono muted">Δx ${state.compareResult.alignment.dx_mm.toFixed(2)} mm · Δy ${state.compareResult.alignment.dy_mm.toFixed(2)} mm · Δθ ${state.compareResult.alignment.dtheta_deg.toFixed(1)}° · NCC ${state.compareResult.alignment.ncc.toFixed(2)} · Overlap ${state.compareResult.alignment.overlap_pct.toFixed(0)}%</span>
+        </div>
+        <div class="swipe-stage">
+          <img class="swipe-img" src="${escapeHtml(state.compareBaselineUrl)}" alt="Baseline aligned" />
+          <img id="swipe-followup-img" class="swipe-img swipe-top" src="${escapeHtml(state.compareFollowupUrl)}" alt="Follow-up aligned" style="clip-path: inset(0 ${100 - state.compareSwipePct}% 0 0);" />
+          <div id="swipe-divider" class="swipe-divider" style="left:${state.compareSwipePct}%"></div>
+          <span class="swipe-label left">Follow-Up</span>
+          <span class="swipe-label right">Baseline</span>
+        </div>
+        <input id="swipe-slider" type="range" min="0" max="100" value="${state.compareSwipePct}" style="width:100%;margin-top:8px;" />
+        <div class="kv-grid" style="margin-top: 12px;">
+          ${state.compareResult.deltas
+            .map(
+              (d) =>
+                `<div><span class="k">Δ ${escapeHtml(d.key)}</span><span class="v">${d.delta >= 0 ? "+" : ""}${d.delta.toFixed(3)}${
+                  d.delta_pct !== null ? ` (${d.delta_pct >= 0 ? "+" : ""}${d.delta_pct.toFixed(1)}%)` : ""
+                }</span></div>`
+            )
+            .join("")}
+        </div>
+      `
+          : ""
+      }
     </section>
 
     ${
@@ -1931,6 +2459,7 @@ function render(): void {
     updateScanHud();
     updateTelemetryDom();
     updateBurstDom();
+    updateGuidanceHud();
   } else {
     renderer?.dispose();
     renderer = null;
@@ -2019,6 +2548,35 @@ function bindEvents(): void {
     skinSealChk?.addEventListener("change", () => {
       state.scan.skinSealUserTouched = true;
       state.scan.requireSkinSeal = skinSealChk.checked;
+    });
+
+    const guideChk = document.querySelector<HTMLInputElement>("#chk-guidance-en");
+    guideChk?.addEventListener("change", () => {
+      void handleSetGuidanceEnabled(guideChk.checked);
+    });
+
+    document.querySelectorAll<HTMLInputElement>("[data-guide-ref]").forEach((chk) => {
+      chk.addEventListener("change", () => {
+        const selected = Array.from(
+          document.querySelectorAll<HTMLInputElement>("[data-guide-ref]:checked")
+        ).map((el) => el.dataset.guideRef || "");
+        state.scan.guidanceSelectedPaths = selected.filter(Boolean);
+        void handleSetGuidanceEnabled(state.scan.guidanceSelectedPaths.length > 0);
+      });
+    });
+
+    const ghostSlider = document.querySelector<HTMLInputElement>("#slider-ghost-opacity");
+    ghostSlider?.addEventListener("input", () => {
+      const v = Number(ghostSlider.value);
+      state.scan.guidanceOpacity = v;
+      const lbl = document.querySelector<HTMLSpanElement>("#val-ghost-opacity");
+      if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+      updateGuidanceHud();
+    });
+
+    const autoCapChk = document.querySelector<HTMLInputElement>("#chk-guidance-autocap");
+    autoCapChk?.addEventListener("change", () => {
+      state.scan.guidanceAutoCapture = autoCapChk.checked;
     });
 
     const prevEnChk = document.querySelector<HTMLInputElement>("#chk-preview-en");
@@ -2195,6 +2753,45 @@ function bindEvents(): void {
       const path = btn.dataset.uploadCapture;
       if (path) void handleUploadLocalCapture(path);
     });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-analyze-local]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const path = btn.dataset.analyzeLocal;
+      if (path) void handleAnalyzeLocalPath(path);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-local-map]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mn = btn.dataset.localMap;
+      if (mn) {
+        state.localAnalysisActiveMap = mn;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#cmp-baseline-select")?.addEventListener("change", (ev) => {
+    state.compareBaselinePath = (ev.target as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#cmp-followup-select")?.addEventListener("change", (ev) => {
+    state.compareFollowupPath = (ev.target as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#btn-compare-local")?.addEventListener("click", () => {
+    void handleCompareLocalScans();
+  });
+
+  const swipeSlider = document.querySelector<HTMLInputElement>("#swipe-slider");
+  swipeSlider?.addEventListener("input", () => {
+    const pct = Number(swipeSlider.value);
+    state.compareSwipePct = pct;
+    const topImg = document.querySelector<HTMLImageElement>("#swipe-followup-img");
+    const div = document.querySelector<HTMLDivElement>("#swipe-divider");
+    if (topImg) topImg.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+    if (div) div.style.left = `${pct}%`;
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-view-results]").forEach((btn) => {

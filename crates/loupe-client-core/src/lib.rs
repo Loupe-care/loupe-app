@@ -6,6 +6,7 @@
 //! - Bitwarden-style `LoupeServerClient` HTTP client supporting custom self-hosted Server URLs.
 //! - Dual-transport (`Wi-Fi SoftAP TCP :5050` + `USB-C Vendor Bulk EP2`) `LUP2` device session.
 
+pub mod analysis;
 pub mod archive;
 pub mod client;
 pub mod crypto;
@@ -13,6 +14,7 @@ pub mod demosaic;
 pub mod device;
 pub mod error;
 pub mod lcal;
+pub mod vision;
 
 pub use archive::{CaptureManifest, FrameEntry, LoupeArchive, Telemetry, VerificationReport};
 pub use client::{
