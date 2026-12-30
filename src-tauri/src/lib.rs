@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use loupe_client_core::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 
 const LPFR_MAGIC: &[u8; 4] = b"LPFR";
@@ -243,10 +243,43 @@ impl Default for GuidanceManager {
     }
 }
 
-fn scan_guidance_candidates(directory: Option<&str>) -> Vec<GuidanceScanCandidate> {
+/// Cross-platform writable application data paths resolved via Tauri's
+/// `app.path().app_data_dir()` (works on macOS, Windows, Linux, iOS, and Android).
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub captures_dir: PathBuf,
+    pub dev_identity_dir: PathBuf,
+    pub session_path: PathBuf,
+}
+
+impl AppPaths {
+    pub fn from_root(root: PathBuf) -> Self {
+        Self {
+            captures_dir: root.join("captures"),
+            dev_identity_dir: root.join("dev-identity"),
+            session_path: root.join("session.json"),
+            data_dir: root,
+        }
+    }
+}
+
+fn resolve_app_data_root(app: &AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().app_data_dir() {
+        return dir;
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home).join(".loupe");
+    }
+    PathBuf::from(".loupe")
+}
+
+fn scan_guidance_candidates(
+    directory: Option<&str>,
+    default_dir: &Path,
+) -> Vec<GuidanceScanCandidate> {
     let dir = match directory {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
-        _ => default_captures_dir(),
+        _ => default_dir.to_path_buf(),
     };
     if !dir.exists() {
         return Vec::new();
@@ -309,8 +342,11 @@ fn load_reference_fingerprint(path: &str) -> Result<ReferenceFingerprint, String
 }
 
 #[tauri::command]
-fn list_guidance_candidates(directory: Option<String>) -> Vec<GuidanceScanCandidate> {
-    scan_guidance_candidates(directory.as_deref())
+fn list_guidance_candidates(
+    directory: Option<String>,
+    paths: State<'_, AppPaths>,
+) -> Vec<GuidanceScanCandidate> {
+    scan_guidance_candidates(directory.as_deref(), &paths.captures_dir)
 }
 
 #[tauri::command]
@@ -319,8 +355,9 @@ async fn set_guidance_config(
     reference_paths: Vec<String>,
     directory: Option<String>,
     guidance: State<'_, GuidanceManager>,
+    paths: State<'_, AppPaths>,
 ) -> Result<GuidanceConfigState, String> {
-    let candidates = scan_guidance_candidates(directory.as_deref());
+    let candidates = scan_guidance_candidates(directory.as_deref(), &paths.captures_dir);
     if !enabled {
         guidance.enabled.store(false, Ordering::SeqCst);
         *guidance.selected_paths.lock().await = Vec::new();
@@ -615,6 +652,7 @@ async fn trigger_burst_capture(
     require_skin_seal: bool,
     out_dir: Option<String>,
     state: State<'_, DeviceManager>,
+    paths: State<'_, AppPaths>,
 ) -> Result<BurstCaptureSummary, String> {
     let dump = {
         let guard = state.session.lock().await;
@@ -626,7 +664,7 @@ async fn trigger_burst_capture(
 
     let dir = match out_dir {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d),
-        _ => default_captures_dir(),
+        _ => paths.captures_dir.clone(),
     };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
@@ -670,16 +708,8 @@ pub struct PackagedArchiveSummary {
     pub verified: bool,
 }
 
-fn default_dev_identity_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".loupe").join("dev-identity")
-    } else {
-        PathBuf::from("./loupe-dev-identity")
-    }
-}
-
-fn load_dev_ca_pubkey_if_present() -> Option<[u8; 32]> {
-    let raw = fs::read_to_string(default_dev_identity_dir().join("dev_ca.pub")).ok()?;
+fn load_dev_ca_pubkey_if_present(dev_identity_dir: &Path) -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(dev_identity_dir.join("dev_ca.pub")).ok()?;
     let bytes = hex::decode(raw.trim()).ok()?;
     bytes.try_into().ok()
 }
@@ -690,12 +720,14 @@ fn load_dev_ca_pubkey_if_present() -> Option<[u8; 32]> {
 async fn package_burst_to_loupe(
     burst_path: String,
     out_dir: Option<String>,
+    paths: State<'_, AppPaths>,
 ) -> Result<PackagedArchiveSummary, String> {
     let bpath = PathBuf::from(burst_path.trim());
     let dir = match out_dir {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
-        _ => default_captures_dir(),
+        _ => paths.captures_dir.clone(),
     };
+    let dev_identity_dir = paths.dev_identity_dir.clone();
     tokio::task::spawn_blocking(move || {
         let raw = fs::read(&bpath).map_err(|e| format!("failed to read {}: {e}", bpath.display()))?;
         if raw.len() < 32 {
@@ -703,7 +735,7 @@ async fn package_burst_to_loupe(
         }
         let hdr = loupe_client_core::BurstHeader::decode(&raw[..32]).map_err(|e| e.to_string())?;
         let mut bundle = DevSigningBundle::load_or_create(
-            default_dev_identity_dir(),
+            dev_identity_dir,
             "LOUPE-REVD-0001",
             "STM32N6570-DK",
             hdr.width as u32,
@@ -764,11 +796,12 @@ fn verify_loupe_archive(
 fn list_local_captures(
     directory: Option<String>,
     ca_pubkey_hex: Option<String>,
+    paths: State<'_, AppPaths>,
 ) -> Result<Vec<LocalCaptureEntry>, String> {
     let ca_pubkey = parse_ca_pubkey(ca_pubkey_hex.as_deref())?;
     let dir = match directory {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d),
-        _ => default_captures_dir(),
+        _ => paths.captures_dir.clone(),
     };
 
     if !dir.exists() {
@@ -799,7 +832,7 @@ fn list_local_captures(
                 let verify_key = if ca_pubkey_hex.as_deref().is_none_or(|s| s.trim().is_empty())
                     && archive.device_cert.ca_key_id == DEV_LOCAL_CA_KEY_ID
                 {
-                    load_dev_ca_pubkey_if_present().unwrap_or(ca_pubkey)
+                    load_dev_ca_pubkey_if_present(&paths.dev_identity_dir).unwrap_or(ca_pubkey)
                 } else {
                     ca_pubkey
                 };
@@ -857,14 +890,6 @@ fn parse_ca_pubkey(ca_pubkey_hex: Option<&str>) -> Result<[u8; 32], String> {
             Ok(arr)
         }
         _ => Ok(DEFAULT_FACTORY_CA_PUBKEY),
-    }
-}
-
-fn default_captures_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join("Loupe").join("captures")
-    } else {
-        PathBuf::from("./captures")
     }
 }
 
@@ -942,9 +967,8 @@ pub struct CloudSessionManager {
     session_path: PathBuf,
 }
 
-impl Default for CloudSessionManager {
-    fn default() -> Self {
-        let session_path = default_session_path();
+impl CloudSessionManager {
+    pub fn load_from_path(session_path: PathBuf) -> Self {
         let state = fs::read_to_string(&session_path)
             .ok()
             .and_then(|s| serde_json::from_str::<CloudSessionState>(&s).ok())
@@ -954,9 +978,7 @@ impl Default for CloudSessionManager {
             session_path,
         }
     }
-}
 
-impl CloudSessionManager {
     fn persist(&self, snapshot: &CloudSessionState) {
         if let Some(parent) = self.session_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -976,14 +998,6 @@ impl CloudSessionManager {
         LoupeServerClient::new(&guard.server_url)
             .map(|c| c.with_auth_token(token))
             .map_err(|e| e.to_string())
-    }
-}
-
-fn default_session_path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".loupe").join("session.json")
-    } else {
-        PathBuf::from("./loupe-session.json")
     }
 }
 
@@ -1185,8 +1199,14 @@ async fn get_result_artifact(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let paths = AppPaths::from_root(resolve_app_data_root(app.handle()));
+            let cloud = CloudSessionManager::load_from_path(paths.session_path.clone());
+            app.manage(paths);
+            app.manage(cloud);
+            Ok(())
+        })
         .manage(DeviceManager::default())
-        .manage(CloudSessionManager::default())
         .manage(GuidanceManager::default())
         .manage(LocalAnalysisManager::default())
         .invoke_handler(tauri::generate_handler![
