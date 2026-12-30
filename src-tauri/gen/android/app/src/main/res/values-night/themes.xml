@@ -1,0 +1,16 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Optical Obsidian dark theme (per Brand Guidelines v1.0) -->
+    <style name="Theme.loupe_app" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/loupe_clay</item>
+        <item name="colorOnPrimary">@color/loupe_porcelain</item>
+        <item name="colorSecondary">@color/loupe_cobalt</item>
+        <item name="colorOnSecondary">@color/loupe_porcelain</item>
+        <item name="colorSurface">@color/loupe_obsidian</item>
+        <item name="colorOnSurface">@color/loupe_porcelain</item>
+        <item name="android:windowBackground">@color/loupe_obsidian</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">false</item>
+    </style>
+</resources>

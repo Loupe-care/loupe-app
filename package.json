@@ -7,12 +7,14 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.6"
   }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Loupe Brand Core Neutrals -->
+    <color name="loupe_obsidian">#FF161615</color>
+    <color name="loupe_porcelain">#FFF5F4F0</color>
+    <color name="loupe_aluminum">#FFE3E1DC</color>
+    <color name="loupe_graphite">#FF6B6A66</color>
+
+    <!-- Loupe Brand Accents -->
+    <color name="loupe_clay">#FFC46D53</color>
+    <color name="loupe_cobalt">#FF2B5288</color>
+</resources>

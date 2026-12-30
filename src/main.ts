@@ -89,8 +89,34 @@ interface ScanState {
   syntheticActive: boolean;
 }
 
+type ThemeMode = "auto" | "light" | "dark";
+
+function isMobilePlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+}
+
+function loadThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem("loupe.themeMode");
+    if (saved === "light" || saved === "dark" || saved === "auto") {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "auto";
+}
+
+function resolveTheme(mode: ThemeMode, tab: AppTab): "light" | "dark" {
+  if (mode === "light" || mode === "dark") return mode;
+  // Brand Guideline Section 5: Optical Obsidian dark canvas during Live Scan, Porcelain light otherwise.
+  return tab === "scan" ? "dark" : "light";
+}
+
 interface AppState {
   tab: AppTab;
+  themeMode: ThemeMode;
   profile: ServerProfile;
   capabilities: ServerCapabilities | null;
   discoveryStatus: string | null;
@@ -107,6 +133,7 @@ interface AppState {
 
 const state: AppState = {
   tab: "scan",
+  themeMode: loadThemeMode(),
   profile: {
     serverUrl: DEFAULT_CLOUD_URL,
     email: null,
@@ -156,7 +183,7 @@ const state: AppState = {
   statusBanner: null,
   scan: {
     connection: "disconnected",
-    transportMode: "usb",
+    transportMode: isMobilePlatform() ? "wifi" : "usb",
     wifiAddr: DEFAULT_WIFI_ADDR,
     hello: null,
     isDkBoard: false,
@@ -273,6 +300,10 @@ function updateScanHud(): void {
   const emptyEl = document.querySelector<HTMLDivElement>("#viewport-empty");
   if (emptyEl) {
     emptyEl.classList.toggle("hidden", s.hasFrame);
+  }
+  const reticleEl = document.querySelector<HTMLDivElement>("#viewport-reticle");
+  if (reticleEl) {
+    reticleEl.classList.toggle("hidden", !s.hasFrame || !s.showReticle);
   }
 
   const fpsChip = document.querySelector<HTMLSpanElement>("#hud-fps");
@@ -721,28 +752,42 @@ async function handleVerifyArchivePath(path: string): Promise<void> {
   render();
 }
 
-function renderTopbar(): string {
+function renderThemeIcon(theme: "light" | "dark"): string {
+  if (theme === "dark") {
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+}
+
+function renderTopbar(activeTheme: "light" | "dark"): string {
   const s = state.scan;
-  const connPill =
+  const statusClass =
     s.connection === "connected"
-      ? `<span class="pill ok">${s.hasTofSensor === true ? "MAINBOARD" : s.hasTofSensor === false || s.isDkBoard ? "BENCH" : "CONNECTED"} · ${escapeHtml(s.hello?.serial ?? "")}</span>`
+      ? "ok"
       : s.connection === "connecting"
-        ? `<span class="pill warn">HANDSHAKING…</span>`
-        : `<span class="pill">No Device</span>`;
+        ? "warn"
+        : "";
+  const statusText =
+    s.connection === "connected"
+      ? escapeHtml(s.hello?.serial || "CONNECTED")
+      : s.connection === "connecting"
+        ? "LINKING"
+        : "STANDBY";
 
-  const modePill = state.profile.localOnlyMode
-    ? `<span class="pill warn">LOCAL-ONLY</span>`
-    : `<span class="pill cobalt">${escapeHtml(state.profile.serverUrl.replace(/^https?:\/\//, ""))}</span>`;
-
-  const runtimePill = isTauriRuntime()
-    ? `<span class="pill ok">Tauri Native</span>`
-    : `<span class="pill">Web Preview</span>`;
+  const themeLabel =
+    state.themeMode === "auto"
+      ? activeTheme === "dark"
+        ? "Obsidian"
+        : "Porcelain"
+      : state.themeMode === "dark"
+        ? "Dark"
+        : "Light";
 
   return `
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 512 512" width="22" height="22">
+          <svg viewBox="0 0 512 512" width="21" height="21">
             <g fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="256" cy="256" r="240.00"/>
               <circle cx="256" cy="256" r="45.71"/>
@@ -753,29 +798,61 @@ function renderTopbar(): string {
         </span>
         <span>loupe</span>
       </div>
-      <div class="status-pills">
-        ${connPill}
-        ${modePill}
-        ${runtimePill}
+      <div class="topbar-meta">
+        <span class="status-inline ${statusClass}">
+          <span class="status-dot"></span>
+          <span>${statusText}</span>
+        </span>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <button id="btn-theme-toggle" class="theme-toggle" type="button" title="Switch Light / Dark Theme">
+          ${renderThemeIcon(activeTheme)}
+          <span>${themeLabel}</span>
+        </button>
       </div>
     </header>
   `;
 }
 
 function renderNav(): string {
-  const tabs: Array<{ id: AppTab; label: string }> = [
-    { id: "scan", label: "Live Scan" },
-    { id: "captures", label: `Captures (${state.captures.length})` },
-    { id: "devices", label: `Devices (${state.devices.length})` },
-    { id: "auth", label: "Server & Auth" },
-    { id: "settings", label: "Settings" },
+  const tabs: Array<{ id: AppTab; label: string; count?: number; icon: string }> = [
+    {
+      id: "scan",
+      label: "Scan",
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>`,
+    },
+    {
+      id: "captures",
+      label: "Captures",
+      count: state.captures.length,
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 10h18M9 10v10"/></svg>`,
+    },
+    {
+      id: "devices",
+      label: "Devices",
+      count: state.devices.length,
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><circle cx="12" cy="11" r="3"/><path d="M10 17h4"/></svg>`,
+    },
+    {
+      id: "auth",
+      label: "Server",
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/></svg>`,
+    },
+    {
+      id: "settings",
+      label: "Settings",
+      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--bg)"/><circle cx="15" cy="17" r="2" fill="var(--bg)"/></svg>`,
+    },
   ];
   return `
-    <nav class="nav">
+    <nav class="nav" aria-label="Primary navigation">
       ${tabs
         .map(
           (t) =>
-            `<button data-tab="${t.id}" class="${state.tab === t.id ? "active" : ""}">${t.label}</button>`
+            `<button data-tab="${t.id}" class="${state.tab === t.id ? "active" : ""}" type="button">
+              ${t.icon}
+              <span>${t.label}</span>
+              ${t.count !== undefined ? `<span class="nav-count">${t.count}</span>` : ""}
+            </button>`
         )
         .join("")}
     </nav>
@@ -799,12 +876,13 @@ function renderScanView(): string {
       <section class="viewport-card">
         <div class="viewport-toolbar">
           <div class="row">
-            <span class="pill ${connected ? "ok" : ""}">
-              ${connected ? "LIVE" : "STANDBY"}
+            <span class="status-inline ${connected ? "ok" : ""}">
+              <span class="status-dot"></span>
+              <span>${connected ? "LIVE FEED" : "OPTICAL STANDBY"}</span>
             </span>
             ${
               connected
-                ? `<span id="board-status-badge" class="pill ${s.hasTofSensor ? "cobalt" : "warn"}">${
+                ? `<span id="board-status-badge" class="tag ${s.hasTofSensor ? "cobalt" : "warn"}">${
                     s.hasTofSensor === true
                       ? "ToF Active"
                       : s.hasTofSensor === false
@@ -817,15 +895,15 @@ function renderScanView(): string {
             }
             ${
               s.hello
-                ? `<span class="mono muted">proto v${s.hello.proto_ver} · fw ${escapeHtml(s.hello.fw_ver)} · ${s.hello.burst_frames}f burst</span>`
-                : `<span class="mono muted">LUP2 · VD16GZ Strategy B RGB-IR</span>`
+                ? `<span class="viewport-spec">LUP2 v${s.hello.proto_ver} · fw ${escapeHtml(s.hello.fw_ver)} · ${s.hello.burst_frames}f</span>`
+                : `<span class="viewport-spec">VD16GZ · 1.53 MP RGB-IR</span>`
             }
           </div>
           <div class="row">
-            <button id="btn-synthetic-pattern" class="btn secondary" style="padding:5px 10px;font-size:12px;">
-              Test Pattern
+            <button id="btn-synthetic-pattern" class="btn secondary compact" type="button">
+              Test CFA
             </button>
-            <button id="btn-toggle-reticle" class="btn secondary" style="padding:5px 10px;font-size:12px;">
+            <button id="btn-toggle-reticle" class="btn secondary compact" type="button">
               Reticle: ${s.showReticle ? "ON" : "OFF"}
             </button>
           </div>
@@ -834,12 +912,12 @@ function renderScanView(): string {
         <div class="viewport-stage">
           <canvas id="preview-canvas" width="560" height="680"></canvas>
 
-          <div id="viewport-reticle" class="viewport-reticle ${s.showReticle ? "" : "hidden"}">
+          <div id="viewport-reticle" class="viewport-reticle ${s.hasFrame && s.showReticle ? "" : "hidden"}">
             <div class="reticle-ring"></div>
           </div>
 
           <div id="viewport-empty" class="viewport-empty ${s.hasFrame ? "hidden" : ""}">
-            <svg viewBox="0 0 512 512" width="68" height="68" aria-hidden="true">
+            <svg viewBox="0 0 512 512" width="54" height="54" aria-hidden="true">
               <g fill="none" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="256" cy="256" r="240.00"/>
                 <circle cx="256" cy="256" r="45.71"/>
@@ -847,11 +925,14 @@ function renderScanView(): string {
                 <path d="M 256.00 409.51 C 327.85 409.51, 391.24 364.45, 413.13 321.09 C 344.78 308.07, 332.03 373.25, 256.00 373.25 C 179.97 373.25, 167.22 308.07, 98.87 321.09 C 120.76 364.45, 184.15 409.51, 256.00 409.51 Z"/>
               </g>
             </svg>
+            <span class="empty-title">No Optical Signal</span>
             <p>
               ${
                 tauri
-                  ? "Connect your STM32N6570-DK or Loupe Mainboard over USB-C or Wi-Fi SoftAP to stream live optical preview."
-                  : "Web Preview mode: direct USB-C / Wi-Fi streaming requires the Tauri runtime. Click Test Pattern to preview the WebGL2 RGB-IR demosaic shader."
+                  ? isMobilePlatform()
+                    ? "Join the Loupe Wi-Fi SoftAP and connect to stream live RGB-IR preview."
+                    : "Connect Loupe over USB-C or Wi-Fi SoftAP to stream live optical preview."
+                  : "Web Preview mode. Click Test CFA to inspect the WebGL2 RGB-IR demosaic shader."
               }
             </p>
           </div>
@@ -974,13 +1055,13 @@ function renderScanView(): string {
 
         <!-- Telemetry -->
         <section class="card stack-sm">
-          <h3>Telemetry</h3>
+          <h3>Instrument Telemetry</h3>
           <div class="telemetry-grid">
-            <div class="kpi-tile"><span class="k">ToF Distance</span><span id="kpi-tof" class="v">—</span></div>
-            <div class="kpi-tile"><span class="k">Skin Seal</span><span id="kpi-seal" class="v">—</span></div>
-            <div class="kpi-tile"><span class="k">LED Temp</span><span id="kpi-temp" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="tof"><span class="k">ToF Distance</span><span id="kpi-tof" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="seal"><span class="k">Skin Seal</span><span id="kpi-seal" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="thermal"><span class="k">LED Temp</span><span id="kpi-temp" class="v">—</span></div>
             <div class="kpi-tile"><span class="k">Battery</span><span id="kpi-batt" class="v">—</span></div>
-            <div class="kpi-tile"><span class="k">Hydration</span><span id="kpi-hyd" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="hydration"><span class="k">Hydration</span><span id="kpi-hyd" class="v">—</span></div>
             <div class="kpi-tile"><span class="k">Transport</span><span id="kpi-xport" class="v">—</span></div>
           </div>
         </section>
@@ -1106,32 +1187,33 @@ function renderAuthView(): string {
 
 function renderDevicesView(): string {
   return `
-    <section class="card">
-      <div class="item-header">
-        <div>
-          <h2>Multi-Device Manager</h2>
-          <p class="subtitle">
-            Bind one or more Loupe units via STM32N657 PKA challenge-response (USB-C or Wi-Fi).
-          </p>
-        </div>
-        <span class="pill cobalt">1:N Account Binding</span>
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Hardware Registry · PKA Challenge-Response</span>
+        <h1>Linked Instruments</h1>
       </div>
+      <span class="tag cobalt">1:N Account Binding</span>
+    </div>
 
-      <div class="list">
+    <section class="card">
+      <div class="ledger">
         ${state.devices
           .map((d) => {
             const transportClass =
               d.transport === "USB-C" || d.transport === "Wi-Fi" ? "ok" : "warn";
             return `
-              <div class="item-card">
+              <div class="ledger-row">
                 <div class="item-header">
                   <div>
                     <strong>${escapeHtml(d.nickname)}</strong>
-                    <span class="mono muted" style="margin-left: 8px;">${escapeHtml(d.serial)}</span>
+                    <div class="mono muted">${escapeHtml(d.serial)}</div>
                   </div>
                   <div class="row">
-                    <span class="pill ${transportClass}">${escapeHtml(d.transport)}</span>
-                    <span class="pill ${d.claimed ? "ok" : "warn"}">${d.claimed ? "Claimed" : "Unclaimed"}</span>
+                    <span class="tag ${transportClass}">${escapeHtml(d.transport)}</span>
+                    <span class="status-inline ${d.claimed ? "ok" : "warn"}">
+                      <span class="status-dot"></span>
+                      <span>${d.claimed ? "Claimed" : "Unclaimed"}</span>
+                    </span>
                   </div>
                 </div>
 
@@ -1140,14 +1222,14 @@ function renderDevicesView(): string {
                   <div><span class="k">Firmware</span><span class="v">v${escapeHtml(d.firmwareVersion)}</span></div>
                   <div><span class="k">LCAL SHA-256</span><span class="v">${escapeHtml(d.lcalSha256)}…</span></div>
                   <div><span class="k">Battery</span><span class="v">${d.batteryMv} mV</span></div>
-                  <div><span class="k">Monotonic Counter</span><span class="v">#${d.lastSeenCounter}</span></div>
+                  <div><span class="k">Counter</span><span class="v">#${d.lastSeenCounter}</span></div>
                 </div>
 
                 <div class="row">
                   ${
                     d.claimed
-                      ? `<button class="btn danger" data-unlink-device="${d.id}">Unlink Device</button>`
-                      : `<button class="btn" data-claim-device="${d.id}">Claim via PKA Challenge</button>`
+                      ? `<button class="btn danger compact" data-unlink-device="${d.id}">Unlink Instrument</button>`
+                      : `<button class="btn compact" data-claim-device="${d.id}">Claim via PKA</button>`
                   }
                 </div>
               </div>
@@ -1161,26 +1243,29 @@ function renderDevicesView(): string {
 
 function renderCapturesView(): string {
   return `
-    <section class="card">
-      <div class="item-header">
-        <div>
-          <h2>Verify Local .loupe Archive Offline</h2>
-          <p class="subtitle">
-            Runs 3-step Proof-of-Skincare verification in Rust (<code>loupe-client-core</code>) with zero cloud calls.
-          </p>
-        </div>
-        <button id="refresh-captures-btn" class="btn secondary">Rescan Local Captures</button>
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Proof-of-Skincare · Cryptographic Provenance</span>
+        <h1>Capture Archive</h1>
       </div>
+      <button id="refresh-captures-btn" class="btn secondary compact" type="button">Rescan Local</button>
+    </div>
+
+    <section class="card">
+      <h3>Offline .loupe Verification</h3>
+      <p class="subtitle">
+        Runs 3-step cryptographic verification locally in Rust (<code>loupe-client-core</code>) with zero cloud calls.
+      </p>
 
       <div class="row" style="margin-bottom: 10px;">
         <input
           id="verify-path-input"
           type="text"
-          style="flex: 1; min-width: 240px;"
+          style="flex: 1; min-width: 220px;"
           value="${escapeHtml(state.verifyPathInput)}"
           placeholder="/path/to/capture_20261223T101500Z_000042.loupe"
         />
-        <button id="verify-archive-btn" class="btn">Verify Offline</button>
+        <button id="verify-archive-btn" class="btn" type="button">Verify</button>
       </div>
 
       ${
@@ -1197,31 +1282,29 @@ function renderCapturesView(): string {
     </section>
 
     <section class="card">
-      <h2>Capture Timeline &amp; Provenance</h2>
-      <p class="subtitle">
-        Every capture carries a Factory-CA-signed certificate, an STM32N657 ECDSA P-256 manifest signature, and per-frame SHA-256 hashes.
-      </p>
-
-      <div class="list">
+      <h3>Timeline Ledger</h3>
+      <div class="ledger">
         ${state.captures
           .map((c) => {
-            const badge = c.verified
-              ? `<span class="pill ok">✓ Proof-of-Skincare Verified</span>`
-              : `<span class="pill err">✕ Verification Failed</span>`;
+            const status = c.verified
+              ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
+              : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
             return `
-              <div class="item-card">
+              <div class="ledger-row">
                 <div class="item-header">
                   <div>
                     <strong class="mono">${escapeHtml(c.filename)}</strong>
                     <div class="muted">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)}</div>
                   </div>
-                  ${badge}
+                  ${status}
                 </div>
 
-                <div class="verify-steps">
-                  <span class="pill ${c.verified ? "ok" : ""}">1. Ed25519 Factory CA (${escapeHtml(c.ca_key_id ?? "loupe-factory-ca-v1")})</span>
-                  <span class="pill ${c.verified ? "ok" : ""}">2. ECDSA P-256 capture.sig</span>
-                  <span class="pill ${c.verified ? "ok" : "err"}">3. ${c.frame_count ?? 0} Frame SHA-256 + LCAL v1</span>
+                <div class="verify-chain">
+                  <span class="verify-step ${c.verified ? "ok" : ""}">01 Ed25519 CA (${escapeHtml(c.ca_key_id ?? "loupe-factory-ca-v1")})</span>
+                  <span>·</span>
+                  <span class="verify-step ${c.verified ? "ok" : ""}">02 ECDSA P-256</span>
+                  <span>·</span>
+                  <span class="verify-step ${c.verified ? "ok" : "err"}">03 ${c.frame_count ?? 0}f SHA-256 + LCAL</span>
                 </div>
 
                 ${
@@ -1234,11 +1317,11 @@ function renderCapturesView(): string {
                   c.telemetry
                     ? `
                   <div class="kv-grid">
-                    <div><span class="k">Device Serial</span><span class="v">${escapeHtml(c.device_serial ?? "—")}</span></div>
+                    <div><span class="k">Serial</span><span class="v">${escapeHtml(c.device_serial ?? "—")}</span></div>
                     <div><span class="k">Counter</span><span class="v">#${c.capture_counter ?? "—"}</span></div>
                     <div><span class="k">ToF Distance</span><span class="v">${c.telemetry.tof_distance_mm.toFixed(1)} mm</span></div>
                     <div><span class="k">Hydration</span><span class="v">${c.telemetry.hydration_pf.toFixed(1)} pF</span></div>
-                    <div><span class="k">LED / Sensor Temp</span><span class="v">${c.telemetry.temp_led_c.toFixed(1)}°C / ${c.telemetry.temp_sensor_c.toFixed(1)}°C</span></div>
+                    <div><span class="k">LED / Sensor</span><span class="v">${c.telemetry.temp_led_c.toFixed(1)}°C / ${c.telemetry.temp_sensor_c.toFixed(1)}°C</span></div>
                     <div><span class="k">Battery</span><span class="v">${c.telemetry.battery_mv} mV</span></div>
                   </div>
                 `
@@ -1255,14 +1338,28 @@ function renderCapturesView(): string {
 
 function renderSettingsView(): string {
   return `
-    <div class="grid-2">
-      <section class="card">
-        <h2>Server URL Switcher</h2>
-        <p class="subtitle">
-          Switch between Loupe Cloud and any self-hosted <code>loupe-server</code> at any time. Local captures remain intact.
-        </p>
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Client Configuration · Warm Precision</span>
+        <h1>Settings</h1>
+      </div>
+      <span class="tag">${isTauriRuntime() ? "Tauri Native" : "Web Preview"}</span>
+    </div>
 
-        <div class="field">
+    <div class="grid-2">
+      <section class="card stack-sm">
+        <h3>Appearance</h3>
+        <p class="subtitle" style="margin-bottom:4px;">
+          Auto follows Loupe Brand Guidelines: Optical Obsidian during Live Scan, Ceramic Porcelain in workspace views.
+        </p>
+        <div class="segmented">
+          <button data-theme-mode="auto" class="${state.themeMode === "auto" ? "active" : ""}" type="button">Auto</button>
+          <button data-theme-mode="light" class="${state.themeMode === "light" ? "active" : ""}" type="button">Porcelain</button>
+          <button data-theme-mode="dark" class="${state.themeMode === "dark" ? "active" : ""}" type="button">Obsidian</button>
+        </div>
+
+        <h3 style="margin-top:10px;">Server Endpoint</h3>
+        <div class="field" style="margin-bottom:4px;">
           <label for="settings-server-url">Active Server URL</label>
           <input
             id="settings-server-url"
@@ -1272,13 +1369,13 @@ function renderSettingsView(): string {
         </div>
 
         <div class="row">
-          <button id="settings-save-url" class="btn">Save &amp; Discover</button>
-          <button id="settings-reset-cloud" class="btn secondary">Reset to Loupe Cloud</button>
+          <button id="settings-save-url" class="btn" type="button">Save &amp; Discover</button>
+          <button id="settings-reset-cloud" class="btn secondary" type="button">Loupe Cloud</button>
         </div>
       </section>
 
       <section class="card">
-        <h2>Local Archive &amp; Trust Anchor</h2>
+        <h3>Local Archive &amp; Trust Anchor</h3>
         <p class="subtitle">
           Configure local <code>.loupe</code> archive folder and review embedded Factory CA trust settings.
         </p>
@@ -1293,10 +1390,10 @@ function renderSettingsView(): string {
         </div>
 
         <div class="kv-grid">
-          <div><span class="k">Factory Root CA ID</span><span class="v">loupe-factory-ca-v1</span></div>
-          <div><span class="k">Verification Engine</span><span class="v">loupe-client-core (Rust)</span></div>
-          <div><span class="k">Target Hardware</span><span class="v">STM32N6570-DK / Rev E</span></div>
-          <div><span class="k">Target Platforms</span><span class="v">macOS / Win / Linux / iOS / Android</span></div>
+          <div><span class="k">Factory Root CA</span><span class="v">loupe-factory-ca-v1</span></div>
+          <div><span class="k">Verifier</span><span class="v">loupe-client-core</span></div>
+          <div><span class="k">Hardware</span><span class="v">STM32N6570-DK / Rev E</span></div>
+          <div><span class="k">Server</span><span class="v">${escapeHtml(state.profile.serverUrl.replace(/^https?:\/\//, ""))}</span></div>
         </div>
       </section>
     </div>
@@ -1326,11 +1423,22 @@ function render(): void {
       break;
   }
 
-  // Brand Guideline Section 5: Optical Obsidian dark canvas during Live Scan, Porcelain light otherwise.
-  const theme = state.tab === "scan" ? "dark" : "light";
+  const theme = resolveTheme(state.themeMode, state.tab);
+  document.documentElement.dataset.theme = theme;
+  const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.content = theme === "dark" ? "#161615" : "#F5F4F0";
+  }
+  const androidBridge = (
+    window as Window & {
+      LoupeAndroid?: { setSystemBarTheme?: (isDark: boolean) => void };
+    }
+  ).LoupeAndroid;
+  androidBridge?.setSystemBarTheme?.(theme === "dark");
+
   root.innerHTML = `
     <div class="shell" data-theme="${theme}">
-      ${renderTopbar()}
+      ${renderTopbar(theme)}
       ${renderNav()}
       <main class="main">
         ${state.statusBanner ? `<div class="alert ok">${escapeHtml(state.statusBanner)}</div>` : ""}
@@ -1352,7 +1460,31 @@ function render(): void {
   bindEvents();
 }
 
+function setThemeMode(mode: ThemeMode): void {
+  state.themeMode = mode;
+  try {
+    localStorage.setItem("loupe.themeMode", mode);
+  } catch {
+    // ignore storage errors
+  }
+  render();
+}
+
 function bindEvents(): void {
+  document.querySelector("#btn-theme-toggle")?.addEventListener("click", () => {
+    const active = resolveTheme(state.themeMode, state.tab);
+    setThemeMode(active === "dark" ? "light" : "dark");
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-theme-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.themeMode as ThemeMode;
+      if (mode === "auto" || mode === "light" || mode === "dark") {
+        setThemeMode(mode);
+      }
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.tab as AppTab;
@@ -1399,7 +1531,7 @@ function bindEvents(): void {
       state.scan.showReticle = !state.scan.showReticle;
       document
         .querySelector("#viewport-reticle")
-        ?.classList.toggle("hidden", !state.scan.showReticle);
+        ?.classList.toggle("hidden", !state.scan.hasFrame || !state.scan.showReticle);
       const btn = document.querySelector<HTMLButtonElement>("#btn-toggle-reticle");
       if (btn) btn.textContent = `Reticle: ${state.scan.showReticle ? "ON" : "OFF"}`;
     });

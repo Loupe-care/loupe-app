@@ -1,8 +1,11 @@
 //! USB-C Vendor-Specific Bulk transport (Interface 2, `EP2 OUT 0x02` / `EP2 IN 0x82`).
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::collections::VecDeque;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use nusb::transfer::RequestBuffer;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use nusb::Interface;
 
 use crate::error::LoupeError;
@@ -13,22 +16,27 @@ pub const LOUPE_USB_VENDOR_IF: u8 = 2;
 pub const LOUPE_USB_EP_OUT: u8 = 0x02;
 pub const LOUPE_USB_EP_IN: u8 = 0x82;
 /// Exact multiple of 512-byte USB HS bulk MPS to prevent macOS IOUSBHost overrun errors.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const USB_READ_CHUNK: usize = 16 * 1024;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbTransport {
     iface: Interface,
     rx_buf: VecDeque<u8>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbReader {
     iface: Interface,
     rx_buf: VecDeque<u8>,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbWriter {
     iface: Interface,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl UsbTransport {
     /// Find and claim the first connected Loupe composite device (`1209:A17A`, IF 2).
     pub fn open_first() -> Result<Self, LoupeError> {
@@ -75,18 +83,21 @@ impl UsbTransport {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl UsbReader {
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LoupeError> {
         read_bulk_exact(&self.iface, &mut self.rx_buf, buf).await
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl UsbWriter {
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), LoupeError> {
         write_bulk_all(&self.iface, data).await
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn write_bulk_all(iface: &Interface, data: &[u8]) -> Result<(), LoupeError> {
     for chunk in data.chunks(USB_READ_CHUNK) {
         let completion = iface.bulk_out(LOUPE_USB_EP_OUT, chunk.to_vec()).await;
@@ -97,6 +108,7 @@ async fn write_bulk_all(iface: &Interface, data: &[u8]) -> Result<(), LoupeError
     Ok(())
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn read_bulk_exact(
     iface: &Interface,
     rx_buf: &mut VecDeque<u8>,
@@ -141,4 +153,49 @@ async fn read_bulk_exact(
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub struct UsbTransport;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub struct UsbReader;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub struct UsbWriter;
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl UsbTransport {
+    pub fn open_first() -> Result<Self, LoupeError> {
+        Err(LoupeError::Transport(
+            "USB-C direct bulk transport is not supported on mobile; connect over Wi-Fi SoftAP"
+                .into(),
+        ))
+    }
+
+    pub fn into_split(self) -> (UsbReader, UsbWriter) {
+        (UsbReader, UsbWriter)
+    }
+
+    pub async fn write_all(&mut self, _data: &[u8]) -> Result<(), LoupeError> {
+        Err(LoupeError::Transport("USB transport unavailable on mobile".into()))
+    }
+
+    pub async fn read_exact(&mut self, _buf: &mut [u8]) -> Result<(), LoupeError> {
+        Err(LoupeError::Transport("USB transport unavailable on mobile".into()))
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl UsbReader {
+    pub async fn read_exact(&mut self, _buf: &mut [u8]) -> Result<(), LoupeError> {
+        Err(LoupeError::Transport("USB transport unavailable on mobile".into()))
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+impl UsbWriter {
+    pub async fn write_all(&mut self, _data: &[u8]) -> Result<(), LoupeError> {
+        Err(LoupeError::Transport("USB transport unavailable on mobile".into()))
+    }
 }

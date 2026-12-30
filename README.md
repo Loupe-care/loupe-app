@@ -115,6 +115,45 @@ npx tauri dev
 
 *(Install `@tauri-apps/cli` locally or globally if not already available, or use `cargo install tauri-cli`.)*
 
+### Android Build & Publishing (Google Play)
+
+Set the Android toolchain environment variables in your shell:
+
+```bash
+export JAVA_HOME="/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export NDK_HOME="$HOME/Library/Android/sdk/ndk/28.2.13676358"
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$HOME/.local/bin:$PATH"
+```
+
+Run a debug APK build:
+
+```bash
+npx tauri android build --debug --apk --target aarch64
+```
+
+When ready to publish a signed release App Bundle (`.aab`) for Google Play (`care.loupe.app`):
+
+```bash
+# 1. Generate an upload keystore (keep it backed up outside git)
+keytool -genkey -v -keystore /path/to/loupe-upload.jks \
+  -keyalg RSA -keysize 2048 -validity 10000 -alias loupe-upload
+
+# 2. Copy and fill in the gitignored signing config
+cp src-tauri/gen/android/keystore.properties.example \
+   src-tauri/gen/android/keystore.properties
+
+# 3. Build the signed release App Bundle (.aab)
+npx tauri android build --aab
+```
+
+Output bundle: `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/app-universal-release.aab`
+
+> **Reminders:**
+> - Never commit `keystore.properties` or any `*.jks` / `*.keystore` file to git.
+> - Bump `versionCode` / `versionName` on every new Play Console upload.
+> - Personal Play Console accounts created after Nov 13, 2023 require ≥ 12 opted-in testers on a **Closed Testing** track for 14 consecutive days before Production access (Organization accounts with a D-U-N-S number are exempt).
+
 ---
 
 ## Related Repositories

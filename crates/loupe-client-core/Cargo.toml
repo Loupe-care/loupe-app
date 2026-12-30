@@ -11,7 +11,6 @@ crc32fast = "1.4"
 ed25519-dalek = "2"
 hex = "0.4"
 jpeg-decoder = "0.3"
-nusb = "0.1"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +21,9 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "time", "rt"] }
 url = "2"
 zstd = "0.13"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+nusb = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
