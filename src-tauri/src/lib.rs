@@ -11,10 +11,11 @@ use loupe_client_core::analysis::{
 };
 use loupe_client_core::vision::{AlignmentEstimate, GuidanceTracker, ReferenceFingerprint};
 use loupe_client_core::{
-    BodySiteSummary, CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig,
-    DemosaicContext, DeviceConfig, DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive,
-    LoupeServerClient, PixelLayout, PreviewFrame, RspHelloAck, ServerCapabilities, UserSummary,
-    VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR,
+    current_utc_rfc3339, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
+    CaptureUploadResponse, DemosaicConfig, DemosaicContext, DevSigningBundle, DeviceConfig,
+    DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive, LoupeServerClient, PixelLayout,
+    PreviewFrame, RspHelloAck, ServerCapabilities, UserSummary, VerificationReport,
+    DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -654,6 +655,87 @@ async fn trigger_burst_capture(
     })
 }
 
+/// Summary returned after packaging a local `LPB1` burst into a signed `.loupe` archive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackagedArchiveSummary {
+    pub archive_path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub device_serial: String,
+    pub capture_counter: u64,
+    pub frame_count: usize,
+    pub ca_key_id: String,
+    pub ca_pubkey_hex: String,
+    pub ca_pubkey_b64: String,
+    pub verified: bool,
+}
+
+fn default_dev_identity_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".loupe").join("dev-identity")
+    } else {
+        PathBuf::from("./loupe-dev-identity")
+    }
+}
+
+fn load_dev_ca_pubkey_if_present() -> Option<[u8; 32]> {
+    let raw = fs::read_to_string(default_dev_identity_dir().join("dev_ca.pub")).ok()?;
+    let bytes = hex::decode(raw.trim()).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Package an `LPB1` burst file into a signed, zstd-compressed `.loupe` archive
+/// using the local dev identity (`ca_key_id = "loupe-dev-local-ca"`).
+#[tauri::command]
+async fn package_burst_to_loupe(
+    burst_path: String,
+    out_dir: Option<String>,
+) -> Result<PackagedArchiveSummary, String> {
+    let bpath = PathBuf::from(burst_path.trim());
+    let dir = match out_dir {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
+        _ => default_captures_dir(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let raw = fs::read(&bpath).map_err(|e| format!("failed to read {}: {e}", bpath.display()))?;
+        if raw.len() < 32 {
+            return Err("burst file too short".to_string());
+        }
+        let hdr = loupe_client_core::BurstHeader::decode(&raw[..32]).map_err(|e| e.to_string())?;
+        let mut bundle = DevSigningBundle::load_or_create(
+            default_dev_identity_dir(),
+            "LOUPE-REVD-0001",
+            "STM32N6570-DK",
+            hdr.width as u32,
+            hdr.height as u32,
+        )
+        .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let ts = current_utc_rfc3339().replace([':', '-'], "");
+        let peek_counter = hdr.burst_id;
+        let filename = format!("capture_{ts}_{peek_counter:06}.loupe");
+        let out_path = dir.join(&filename);
+        let report = bundle
+            .package_burst_file(&bpath, &out_path, "0.1.0")
+            .map_err(|e| e.to_string())?;
+        let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        Ok(PackagedArchiveSummary {
+            archive_path: out_path.to_string_lossy().to_string(),
+            filename,
+            size_bytes,
+            device_serial: report.device_serial,
+            capture_counter: report.capture_counter,
+            frame_count: report.frame_count,
+            ca_key_id: report.ca_key_id,
+            ca_pubkey_hex: bundle.ca_pubkey_hex(),
+            ca_pubkey_b64: bundle.ca_pubkey_b64(),
+            verified: report.verified,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Discover server capabilities from any Loupe Cloud or self-hosted `loupe-server` URL.
 #[tauri::command]
 async fn discover_server(server_url: String) -> Result<ServerCapabilities, String> {
@@ -713,7 +795,15 @@ fn list_local_captures(
         let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
 
         match LoupeArchive::from_file(&path) {
-            Ok(archive) => match archive.verify_offline(&ca_pubkey) {
+            Ok(archive) => {
+                let verify_key = if ca_pubkey_hex.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && archive.device_cert.ca_key_id == DEV_LOCAL_CA_KEY_ID
+                {
+                    load_dev_ca_pubkey_if_present().unwrap_or(ca_pubkey)
+                } else {
+                    ca_pubkey
+                };
+                match archive.verify_offline(&verify_key) {
                 Ok(report) => entries.push(LocalCaptureEntry {
                     filename,
                     path: path.to_string_lossy().to_string(),
@@ -736,7 +826,8 @@ fn list_local_captures(
                     verified: false,
                     verification_error: Some(err.to_string()),
                 }),
-            },
+            }
+            }
             Err(err) => entries.push(LocalCaptureEntry {
                 filename,
                 path: path.to_string_lossy().to_string(),
@@ -1103,6 +1194,7 @@ pub fn run() {
             disconnect_device,
             set_device_config,
             trigger_burst_capture,
+            package_burst_to_loupe,
             demosaic_preview_jpeg,
             discover_server,
             verify_loupe_archive,

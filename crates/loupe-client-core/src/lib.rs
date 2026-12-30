@@ -16,7 +16,10 @@ pub mod error;
 pub mod lcal;
 pub mod vision;
 
-pub use archive::{CaptureManifest, FrameEntry, LoupeArchive, Telemetry, VerificationReport};
+pub use archive::{
+    current_utc_rfc3339, pack_burst_to_loupe, CaptureManifest, DevSigningBundle, FrameEntry,
+    LoupeArchive, Telemetry, VerificationReport, DEV_LOCAL_CA_KEY_ID, FIRMWARE_FRAME_SPECS,
+};
 pub use client::{
     AnalysisResultSummary, AuthTokens, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
     CaptureUploadResponse, DeviceChallenge, DeviceClaimRequest, DeviceSummary, LoupeServerClient,

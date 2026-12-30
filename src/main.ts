@@ -20,6 +20,7 @@ import {
   listCloudDevices,
   listGuidanceCandidates,
   listLocalCaptures,
+  packageBurstToLoupe,
   SAMPLE_LOCAL_CAPTURES,
   setDeviceConfig,
   setGuidanceConfig,
@@ -485,13 +486,29 @@ function updateBurstDom(): void {
         <div class="mono" style="margin-top:4px;opacity:0.85;">${escapeHtml(b.saved_path)}</div>
         ${
           isTauriRuntime()
-            ? `<button id="btn-analyze-last-burst" class="btn secondary compact" type="button" style="margin-top:8px;">Analyze Burst Locally</button>`
+            ? `<div class="row" style="margin-top:8px;">
+                <button id="btn-analyze-last-burst" class="btn secondary compact" type="button">Analyze Burst Locally</button>
+                <button id="btn-package-last-burst" class="btn compact" type="button">Package as .loupe</button>
+              </div>`
             : ""
         }
       </div>`;
     document.querySelector("#btn-analyze-last-burst")?.addEventListener("click", () => {
       state.tab = "captures";
       void handleAnalyzeLocalPath(b.saved_path);
+    });
+    document.querySelector("#btn-package-last-burst")?.addEventListener("click", () => {
+      void (async () => {
+        try {
+          const pkg = await packageBurstToLoupe(b.saved_path, state.capturesDir);
+          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}, ${pkg.ca_key_id}) — verified offline!`;
+          state.tab = "captures";
+          await handleRefreshCaptures();
+        } catch (err) {
+          state.scan.error = err instanceof Error ? err.message : "Packaging failed.";
+          updateStatusDom();
+        }
+      })();
     });
     return;
   }

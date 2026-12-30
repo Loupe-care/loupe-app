@@ -155,3 +155,68 @@ fn detects_untrusted_factory_ca() {
     let err = loaded.verify_offline(&wrong_ca_pk).unwrap_err();
     assert!(matches!(err, LoupeError::InvalidSignature(_)));
 }
+
+#[test]
+fn packages_lpb1_burst_into_verifiable_and_analyzable_loupe_archive() {
+    use loupe_client_core::analysis::analyze_loupe_archive;
+    use loupe_client_core::device::protocol::BurstHeader;
+    use loupe_client_core::DevSigningBundle;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("loupe_pack_rt_{ts}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    let (w, h) = (64usize, 64usize);
+    let frame_sz = (w * h * 5) / 4;
+    let hdr = BurstHeader {
+        burst_id: 7,
+        num_frames: 12,
+        width: w as u16,
+        height: h as u16,
+        bpp_code: 10,
+        payload_sz: (frame_sz * 12) as u32,
+        led_temp_c: 28.4,
+        tof_mm: 39.5,
+        crc32: 0,
+    };
+    let mut burst_bytes = Vec::with_capacity(32 + frame_sz * 12);
+    burst_bytes.extend_from_slice(&hdr.encode());
+    for i in 0..12u16 {
+        let v = (100 + i * 35).min(1023);
+        let hi = (v >> 2) as u8;
+        let lo = (v & 3) as u8;
+        let lsb = lo | (lo << 2) | (lo << 4) | (lo << 6);
+        for _ in 0..((w * h) / 4) {
+            burst_bytes.extend_from_slice(&[hi, hi, hi, hi, lsb]);
+        }
+    }
+    let burst_path = dir.join("burst_0007.bin");
+    fs::write(&burst_path, &burst_bytes).unwrap();
+
+    let mut bundle = DevSigningBundle::load_or_create(
+        dir.join("identity"),
+        "LOUPE-DK-TEST",
+        "STM32N6570-DK",
+        w as u32,
+        h as u32,
+    )
+    .unwrap();
+    let loupe_path = dir.join("capture.loupe");
+    let report = bundle.package_burst_file(&burst_path, &loupe_path, "0.1.0").unwrap();
+    assert!(report.verified);
+    assert_eq!(report.frame_count, 12);
+    assert_eq!(report.capture_counter, 1);
+
+    let reloaded = LoupeArchive::from_file(&loupe_path).unwrap();
+    assert!(reloaded.verify_offline(&bundle.ca_pubkey()).unwrap().verified);
+
+    let analysis = analyze_loupe_archive(&loupe_path).unwrap();
+    assert_eq!(analysis.frame_count, 12);
+    assert!(analysis.maps.contains_key("xpol_rgb"));
+    assert!(analysis.maps.contains_key("melanin_map"));
+    assert!(analysis.maps.contains_key("normal_map"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

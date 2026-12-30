@@ -21,6 +21,7 @@ import {
   type LocalAnalysisSummary,
   type LocalCaptureEntry,
   type LongitudinalComparisonView,
+  type PackagedArchiveSummary,
   type PreviewFramePacket,
   type ServerCapabilities,
   type UserSummary,
@@ -229,6 +230,19 @@ export async function triggerBurstCapture(
   }
   return invoke<BurstCaptureSummary>("trigger_burst_capture", {
     requireSkinSeal,
+    outDir: outDir?.trim() || null,
+  });
+}
+
+export async function packageBurstToLoupe(
+  burstPath: string,
+  outDir?: string
+): Promise<PackagedArchiveSummary> {
+  if (!isTauriRuntime()) {
+    throw new Error("Packaging .loupe archives requires the Tauri runtime.");
+  }
+  return invoke<PackagedArchiveSummary>("package_burst_to_loupe", {
+    burstPath,
     outDir: outDir?.trim() || null,
   });
 }

@@ -179,6 +179,19 @@ export interface BurstCaptureSummary {
   saved_path: string;
 }
 
+export interface PackagedArchiveSummary {
+  archive_path: string;
+  filename: string;
+  size_bytes: number;
+  device_serial: string;
+  capture_counter: number;
+  frame_count: number;
+  ca_key_id: string;
+  ca_pubkey_hex: string;
+  ca_pubkey_b64: string;
+  verified: boolean;
+}
+
 export const PKT_FLAG_RAW_CFA = 1 << 1;
 
 export const CFG_MASK_PREVIEW_ENABLED = 1 << 0;

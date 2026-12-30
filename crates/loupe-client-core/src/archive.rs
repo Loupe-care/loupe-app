@@ -2,16 +2,45 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
+use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
+use p256::pkcs8::EncodePublicKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, Header};
 
-use crate::crypto::{sha256_hex, verify_capture_signature, verify_device_cert, DeviceCert};
+use crate::crypto::{
+    canonical_cert_payload, sha256_hex, verify_capture_signature, verify_device_cert, DeviceCert,
+};
+use crate::device::protocol::{BurstHeader, BURST_HEADER_LEN};
+use crate::device::BurstDump;
 use crate::error::LoupeError;
-use crate::lcal::parse_lcal;
+use crate::lcal::{parse_lcal, sample_lcal_blob};
 
 /// Standard zstd frame magic bytes (`0xFD2FB528` little-endian).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Key ID reserved strictly for locally packaged DK/bench archives (never production CA).
+pub const DEV_LOCAL_CA_KEY_ID: &str = "loupe-dev-local-ca";
+
+/// Canonical 12-frame firmware acquisition recipe matching `firmware/Loupe-Mainboard/app/Src/loupe_capture.c`.
+pub const FIRMWARE_FRAME_SPECS: [(&str, u32); 12] = [
+    ("frames/00_DARK_REF.raw10", 2000),
+    ("frames/01_WHITE_N.raw10", 8000),
+    ("frames/02_WHITE_E.raw10", 8000),
+    ("frames/03_WHITE_S.raw10", 8000),
+    ("frames/04_WHITE_W.raw10", 8000),
+    ("frames/05_CROSS_POL.raw10", 10000),
+    ("frames/06_UV_405NM.raw10", 18000),
+    ("frames/07_BLUE_450NM.raw10", 10000),
+    ("frames/08_GREEN_525NM.raw10", 10000),
+    ("frames/09_DEEP_RED_660NM.raw10", 10000),
+    ("frames/10_NIR_850NM.raw10", 12000),
+    ("frames/11_AMBER_590NM.raw10", 12000),
+];
 
 /// Capture telemetry recorded in `manifest.json` (`02_Device_Identity_and_Loupe_Archive_Spec.md` §4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,4 +289,320 @@ fn append_tar_entry(
     header.set_cksum();
     builder.append_data(&mut header, path, Cursor::new(data))?;
     Ok(())
+}
+
+/// Package a received `LPB1` 12-frame `BurstDump` into a signed `.loupe` `LoupeArchive`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_burst_to_loupe<F>(
+    burst: &BurstDump,
+    device_cert: DeviceCert,
+    lcal_bin: Vec<u8>,
+    firmware_version: &str,
+    capture_counter: u64,
+    captured_at_utc: &str,
+    telemetry: Telemetry,
+    sign_manifest: F,
+) -> Result<LoupeArchive, LoupeError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, LoupeError>,
+{
+    let w = burst.header.width as usize;
+    let h = burst.header.height as usize;
+    let nf = burst.header.num_frames as usize;
+    if w == 0 || h == 0 || nf == 0 {
+        return Err(LoupeError::Protocol("invalid burst dimensions for .loupe packaging".into()));
+    }
+    let frame_bytes = (w * h * 5) / 4;
+    if burst.payload.len() < frame_bytes * nf {
+        return Err(LoupeError::Protocol(format!(
+            "burst payload truncated: got {} bytes, need {}",
+            burst.payload.len(),
+            frame_bytes * nf
+        )));
+    }
+
+    let mut frame_entries = Vec::with_capacity(nf);
+    let mut frames = BTreeMap::new();
+    for i in 0..nf {
+        let start = i * frame_bytes;
+        let data = burst.payload[start..start + frame_bytes].to_vec();
+        let (path_str, exposure_us) = if i < FIRMWARE_FRAME_SPECS.len() {
+            (FIRMWARE_FRAME_SPECS[i].0.to_string(), FIRMWARE_FRAME_SPECS[i].1)
+        } else {
+            (format!("frames/frame_{i:02}.raw10"), 8000)
+        };
+        let digest = sha256_hex(&data);
+        frame_entries.push(FrameEntry {
+            path: path_str.clone(),
+            exposure_us,
+            gain: 1.0,
+            sha256: digest,
+        });
+        frames.insert(path_str, data);
+    }
+
+    let manifest = CaptureManifest {
+        format_version: 1,
+        device_serial: device_cert.serial.clone(),
+        capture_counter,
+        captured_at_utc: captured_at_utc.to_string(),
+        firmware_version: firmware_version.to_string(),
+        lcal_sha256: device_cert.lcal_sha256.clone(),
+        telemetry,
+        frames: frame_entries,
+    };
+    let manifest_raw = serde_json::to_vec_pretty(&manifest)?;
+    let capture_sig = sign_manifest(&manifest_raw)?;
+
+    Ok(LoupeArchive {
+        manifest,
+        manifest_raw,
+        device_cert,
+        capture_sig,
+        lcal_bin: Some(lcal_bin),
+        frames,
+    })
+}
+
+/// Read 32 OS-random bytes (falling back to hashed timestamp+PID if `/dev/urandom` is unavailable).
+fn random_bytes_32(domain: &[u8]) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(now.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let digest = h.finalize();
+    buf.copy_from_slice(&digest);
+    buf
+}
+
+/// Format current UTC time as RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` (zero extra deps).
+pub fn current_utc_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Local development signing bundle for packaging bench/DK `LPB1` bursts into verifiable
+/// `.loupe` archives (`ca_key_id = "loupe-dev-local-ca"`). Never used as a production CA.
+pub struct DevSigningBundle {
+    dir: std::path::PathBuf,
+    ca_pubkey: [u8; 32],
+    device_sk: P256SigningKey,
+    pub device_cert: DeviceCert,
+    pub lcal_bin: Vec<u8>,
+    counter: u64,
+}
+
+impl DevSigningBundle {
+    /// Load an existing dev identity from `dir`, or generate and persist a fresh one.
+    pub fn load_or_create(
+        dir: impl AsRef<Path>,
+        serial: &str,
+        hw_rev: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, LoupeError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let ca_key_path = dir.join("dev_ca.key");
+        let ca_pub_path = dir.join("dev_ca.pub");
+        let dev_key_path = dir.join("dev_device.key");
+        let cert_path = dir.join("device_cert.json");
+        let lcal_path = dir.join("lcal.bin");
+        let counter_path = dir.join("counter.txt");
+
+        let counter: u64 = fs::read_to_string(&counter_path)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+
+        if ca_key_path.exists()
+            && ca_pub_path.exists()
+            && dev_key_path.exists()
+            && cert_path.exists()
+            && lcal_path.exists()
+        {
+            let ca_pub_bytes = hex::decode(fs::read_to_string(&ca_pub_path)?.trim())?;
+            let ca_pubkey: [u8; 32] = ca_pub_bytes
+                .try_into()
+                .map_err(|_| LoupeError::InvalidDeviceCert("dev_ca.pub must be 32 bytes".into()))?;
+            let dev_sk_bytes = hex::decode(fs::read_to_string(&dev_key_path)?.trim())?;
+            let device_sk = P256SigningKey::from_slice(&dev_sk_bytes)
+                .map_err(|e| LoupeError::InvalidDeviceCert(format!("dev_device.key: {e}")))?;
+            let device_cert: DeviceCert = serde_json::from_slice(&fs::read(&cert_path)?)?;
+            let lcal_bin = fs::read(&lcal_path)?;
+
+            if verify_device_cert(&device_cert, &ca_pubkey).is_ok() {
+                // Regenerate lcal + cert if dimensions changed
+                if let Ok(parsed) = parse_lcal(&lcal_bin) {
+                    if parsed.intrinsics.width == width && parsed.intrinsics.height == height {
+                        return Ok(Self {
+                            dir,
+                            ca_pubkey,
+                            device_sk,
+                            device_cert,
+                            lcal_bin,
+                            counter,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Generate fresh dev Ed25519 CA + ECDSA P-256 device keypair
+        let ca_seed = random_bytes_32(b"loupe-dev-ca-seed");
+        let ca_sk = EdSigningKey::from_bytes(&ca_seed);
+        let ca_pubkey = ca_sk.verifying_key().to_bytes();
+
+        let dev_seed = random_bytes_32(b"loupe-dev-device-seed");
+        let device_sk = P256SigningKey::from_slice(&dev_seed)
+            .map_err(|e| LoupeError::InvalidDeviceCert(format!("P-256 keygen failed: {e}")))?;
+        let dev_spki = p256::PublicKey::from(device_sk.verifying_key())
+            .to_public_key_der()
+            .map_err(|e| LoupeError::InvalidDeviceCert(format!("SPKI encode failed: {e}")))?;
+
+        let mut lcal_blob = sample_lcal_blob();
+        lcal_blob.intrinsics.width = width;
+        lcal_blob.intrinsics.height = height;
+        lcal_blob.intrinsics.cx = (width as f32) * 0.5;
+        lcal_blob.intrinsics.cy = (height as f32) * 0.5;
+        let lcal_bin = lcal_blob.to_bytes()?;
+        let parsed_lcal = parse_lcal(&lcal_bin)?;
+        let lcal_sha256 = parsed_lcal.sha256_hex();
+
+        let mut device_cert = DeviceCert {
+            version: 1,
+            serial: serial.to_string(),
+            hw_rev: hw_rev.to_string(),
+            mcu_uid_sha256: sha256_hex(serial.as_bytes()),
+            pubkey_alg: "ES256".to_string(),
+            pubkey_b64: BASE64.encode(dev_spki.as_bytes()),
+            lcal_version: 1,
+            lcal_sha256,
+            provisioned_at: current_utc_rfc3339(),
+            ca_key_id: DEV_LOCAL_CA_KEY_ID.to_string(),
+            ca_sig_b64: String::new(),
+        };
+        let canonical = canonical_cert_payload(&device_cert)?;
+        device_cert.ca_sig_b64 = BASE64.encode(ca_sk.sign(&canonical).to_bytes());
+
+        fs::write(&ca_key_path, hex::encode(ca_seed))?;
+        fs::write(&ca_pub_path, hex::encode(ca_pubkey))?;
+        fs::write(&dev_key_path, hex::encode(dev_seed))?;
+        fs::write(&lcal_path, &lcal_bin)?;
+        fs::write(&cert_path, serde_json::to_vec_pretty(&device_cert)?)?;
+        if !counter_path.exists() {
+            fs::write(&counter_path, counter.to_string())?;
+        }
+
+        Ok(Self {
+            dir,
+            ca_pubkey,
+            device_sk,
+            device_cert,
+            lcal_bin,
+            counter,
+        })
+    }
+
+    pub fn ca_pubkey(&self) -> [u8; 32] {
+        self.ca_pubkey
+    }
+
+    pub fn ca_pubkey_hex(&self) -> String {
+        hex::encode(self.ca_pubkey)
+    }
+
+    pub fn ca_pubkey_b64(&self) -> String {
+        BASE64.encode(self.ca_pubkey)
+    }
+
+    pub fn next_counter(&mut self) -> Result<u64, LoupeError> {
+        self.counter += 1;
+        fs::write(self.dir.join("counter.txt"), self.counter.to_string())?;
+        Ok(self.counter)
+    }
+
+    /// Sign raw `manifest.json` bytes with the dev ECDSA P-256 key (DER format).
+    pub fn sign_manifest(&self, manifest_raw: &[u8]) -> Result<Vec<u8>, LoupeError> {
+        use p256::ecdsa::signature::Signer as _;
+        let sig: P256Signature = self.device_sk.sign(manifest_raw);
+        Ok(sig.to_der().as_bytes().to_vec())
+    }
+
+    /// Package an `LPB1` raw burst file into a zstd-compressed, signed & self-verified `.loupe` file.
+    pub fn package_burst_file(
+        &mut self,
+        burst_path: impl AsRef<Path>,
+        out_path: impl AsRef<Path>,
+        firmware_version: &str,
+    ) -> Result<VerificationReport, LoupeError> {
+        let bytes = fs::read(burst_path)?;
+        if bytes.len() < BURST_HEADER_LEN {
+            return Err(LoupeError::Protocol("burst file too short".into()));
+        }
+        let header = BurstHeader::decode(&bytes[..BURST_HEADER_LEN])?;
+        let payload = bytes[BURST_HEADER_LEN..].to_vec();
+        let burst = BurstDump {
+            header: header.clone(),
+            payload,
+            crc_ok: true,
+        };
+        let telemetry = Telemetry {
+            temp_led_c: header.led_temp_c,
+            temp_sensor_c: header.led_temp_c,
+            tof_distance_mm: header.tof_mm,
+            hydration_pf: 0.0,
+            battery_mv: 4000,
+        };
+        let counter = self.next_counter()?;
+        let captured_at = current_utc_rfc3339();
+        let archive = pack_burst_to_loupe(
+            &burst,
+            self.device_cert.clone(),
+            self.lcal_bin.clone(),
+            firmware_version,
+            counter,
+            &captured_at,
+            telemetry,
+            |raw| self.sign_manifest(raw),
+        )?;
+        let report = archive.verify_offline(&self.ca_pubkey)?;
+        let zstd_bytes = archive.to_zstd_tar_bytes(3)?;
+        if let Some(parent) = out_path.as_ref().parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, zstd_bytes)?;
+        Ok(report)
+    }
 }
