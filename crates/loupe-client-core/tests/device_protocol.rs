@@ -10,7 +10,7 @@ use loupe_client_core::device::protocol::{
 use loupe_client_core::device::{DeviceSession, PreviewFrame, TransportKind};
 
 #[test]
-fn lup2_and_art1_roundtrip() {
+fn lup2_and_lpb1_roundtrip() {
     let cfg = DeviceConfig {
         mask: CFG_MASK_LIGHT_MODE | CFG_MASK_PREVIEW_FPS,
         preview_enabled: 1,

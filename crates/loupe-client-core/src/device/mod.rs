@@ -1,5 +1,5 @@
 //! High-level `DeviceSession` managing `LUP2` handshake, keepalive, live MJPEG
-//! preview frames, settings commands, and 12-frame `ART1` burst dumps.
+//! preview frames, settings commands, and 12-frame `LPB1` burst dumps.
 
 pub mod protocol;
 pub mod transport;

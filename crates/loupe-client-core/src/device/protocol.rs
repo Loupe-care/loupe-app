@@ -1,11 +1,11 @@
-//! Exact Rust mirror of `firmware/Loupe-Mainboard/app/Inc/loupe_protocol.h` (`LUP2` + `ART1`).
+//! Exact Rust mirror of `firmware/Loupe-Mainboard/app/Inc/loupe_protocol.h` (`LUP2` + `LPB1`).
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoupeError;
 
 pub const LUP2_MAGIC: [u8; 4] = *b"LUP2";
-pub const ART1_MAGIC: [u8; 4] = *b"ART1";
+pub const LPB1_MAGIC: [u8; 4] = *b"LPB1";
 pub const LOUPE_PROTO_VERSION: u16 = 2;
 pub const PKT_HEADER_LEN: usize = 16;
 pub const BURST_HEADER_LEN: usize = 32;
@@ -444,7 +444,7 @@ impl EvtStatus {
     }
 }
 
-/// 32-byte `ART1` burst header nested inside `DATA_BURST_DUMP`.
+/// 32-byte `LPB1` burst header nested inside `DATA_BURST_DUMP`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BurstHeader {
     pub burst_id: u32,
@@ -461,7 +461,7 @@ pub struct BurstHeader {
 impl BurstHeader {
     pub fn encode(&self) -> [u8; BURST_HEADER_LEN] {
         let mut out = [0u8; BURST_HEADER_LEN];
-        out[0..4].copy_from_slice(&ART1_MAGIC);
+        out[0..4].copy_from_slice(&LPB1_MAGIC);
         out[4..8].copy_from_slice(&self.burst_id.to_le_bytes());
         out[8..10].copy_from_slice(&self.num_frames.to_le_bytes());
         out[10..12].copy_from_slice(&self.width.to_le_bytes());
@@ -476,11 +476,11 @@ impl BurstHeader {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
         if bytes.len() < BURST_HEADER_LEN {
-            return Err(LoupeError::Protocol("ART1 burst header too short".into()));
+            return Err(LoupeError::Protocol("LPB1 burst header too short".into()));
         }
-        if bytes[0..4] != ART1_MAGIC {
+        if bytes[0..4] != LPB1_MAGIC {
             return Err(LoupeError::Protocol(format!(
-                "invalid ART1 magic: {:?}",
+                "invalid LPB1 magic: {:?}",
                 &bytes[0..4]
             )));
         }

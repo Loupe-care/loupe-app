@@ -51,7 +51,7 @@ impl Default for DeviceManager {
     }
 }
 
-/// Summary returned after saving a received 12-frame `ART1` burst dump.
+/// Summary returned after saving a received 12-frame `LPB1` burst dump.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BurstCaptureSummary {
     pub burst_id: u32,
@@ -230,7 +230,7 @@ async fn set_device_config(
     session.set_config(config).await
 }
 
-/// Trigger a 12-frame RAW10 burst capture and persist the `ART1` burst dump locally.
+/// Trigger a 12-frame RAW10 burst capture and persist the `LPB1` burst dump locally.
 #[tauri::command]
 async fn trigger_burst_capture(
     require_skin_seal: bool,
