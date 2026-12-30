@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
-use p256::ecdsa::signature::Signer as P256Signer;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use p256::pkcs8::EncodePublicKey;
 

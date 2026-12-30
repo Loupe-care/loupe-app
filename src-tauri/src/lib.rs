@@ -677,10 +677,14 @@ async fn upload_capture_file(
 
 #[tauri::command]
 async fn list_cloud_captures(
+    body_site_id: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Vec<CaptureSummary>, String> {
     let client = cloud.authed_client().await?;
-    client.list_captures().await.map_err(|e| e.to_string())
+    client
+        .list_captures_filtered(body_site_id.as_deref(), None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -693,6 +697,21 @@ async fn get_capture_results(
         .get_capture_results(capture_id.trim())
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_result_artifact(
+    capture_id: String,
+    result_id: String,
+    artifact_name: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<Response, String> {
+    let client = cloud.authed_client().await?;
+    let bytes = client
+        .get_result_artifact(capture_id.trim(), result_id.trim(), artifact_name.trim())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Response::new(bytes))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -720,7 +739,8 @@ pub fn run() {
             create_body_site,
             upload_capture_file,
             list_cloud_captures,
-            get_capture_results
+            get_capture_results,
+            get_result_artifact
         ])
         .run(tauri::generate_context!())
         .expect("error while running Loupe Tauri application");

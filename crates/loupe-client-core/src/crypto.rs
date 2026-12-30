@@ -186,7 +186,6 @@ pub fn verify_auth_challenge_signature(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
-    use p256::ecdsa::signature::Signer as P256Signer;
     use p256::ecdsa::SigningKey as P256SigningKey;
     use p256::pkcs8::EncodePublicKey;
 

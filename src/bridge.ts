@@ -468,11 +468,17 @@ export async function uploadCaptureFile(
   );
 }
 
-export async function listCloudCaptures(): Promise<CloudCaptureSummary[]> {
+export async function listCloudCaptures(
+  bodySiteId?: string
+): Promise<CloudCaptureSummary[]> {
+  const trimmed = bodySiteId?.trim() || "";
   if (isTauriRuntime()) {
-    return invoke<CloudCaptureSummary[]>("list_cloud_captures");
+    return invoke<CloudCaptureSummary[]>("list_cloud_captures", {
+      bodySiteId: trimmed || null,
+    });
   }
-  return browserFetchJson<CloudCaptureSummary[]>("/api/v1/captures");
+  const qs = trimmed ? `?body_site_id=${encodeURIComponent(trimmed)}` : "";
+  return browserFetchJson<CloudCaptureSummary[]>(`/api/v1/captures${qs}`);
 }
 
 export async function getCaptureResults(
@@ -484,6 +490,39 @@ export async function getCaptureResults(
   return browserFetchJson<CaptureResultsResponse>(
     `/api/v1/captures/${encodeURIComponent(captureId)}/results`
   );
+}
+
+export async function getResultArtifactUrl(
+  captureId: string,
+  resultId: string,
+  artifactName: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    const buf = await invoke<ArrayBuffer>("get_result_artifact", {
+      captureId,
+      resultId,
+      artifactName,
+    });
+    return URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+  }
+
+  const sess = readBrowserSession();
+  const base = sess.server_url.trim().replace(/\/+$/, "");
+  const headers = new Headers();
+  if (sess.access_token) {
+    headers.set("Authorization", `Bearer ${sess.access_token}`);
+  }
+  const url = `${base}/api/v1/captures/${encodeURIComponent(
+    captureId
+  )}/results/${encodeURIComponent(resultId)}/artifacts/${encodeURIComponent(
+    artifactName
+  )}`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} loading artifact ${artifactName}`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export const SAMPLE_LOCAL_CAPTURES: LocalCaptureEntry[] = [

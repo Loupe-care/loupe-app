@@ -411,7 +411,25 @@ impl LoupeServerClient {
 
     /// List captures belonging to the authenticated user (`GET /api/v1/captures`).
     pub async fn list_captures(&self) -> Result<Vec<CaptureSummary>, LoupeError> {
-        let url = self.endpoint("/api/v1/captures")?;
+        self.list_captures_filtered(None, None).await
+    }
+
+    /// List captures optionally filtered by `body_site_id` and/or `device_id`.
+    pub async fn list_captures_filtered(
+        &self,
+        body_site_id: Option<&str>,
+        device_id: Option<&str>,
+    ) -> Result<Vec<CaptureSummary>, LoupeError> {
+        let mut url = self.endpoint("/api/v1/captures")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            if let Some(sid) = body_site_id.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("body_site_id", sid);
+            }
+            if let Some(did) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                qp.append_pair("device_id", did);
+            }
+        }
         let resp = self.apply_auth(self.http.get(url)).send().await?;
         parse_json_response(resp).await
     }
@@ -424,6 +442,21 @@ impl LoupeServerClient {
         let url = self.endpoint(&format!("/api/v1/captures/{capture_id}/results"))?;
         let resp = self.apply_auth(self.http.get(url)).send().await?;
         parse_json_response(resp).await
+    }
+
+    /// Download a reconstructed PNG artifact (`GET /api/v1/captures/{cid}/results/{rid}/artifacts/{name}`).
+    pub async fn get_result_artifact(
+        &self,
+        capture_id: &str,
+        result_id: &str,
+        artifact_name: &str,
+    ) -> Result<Vec<u8>, LoupeError> {
+        let url = self.endpoint(&format!(
+            "/api/v1/captures/{capture_id}/results/{result_id}/artifacts/{artifact_name}"
+        ))?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        let resp = ensure_success(resp).await?;
+        Ok(resp.bytes().await?.to_vec())
     }
 }
 

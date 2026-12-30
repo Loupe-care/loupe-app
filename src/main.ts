@@ -9,6 +9,7 @@ import {
   discoverServer,
   getCaptureResults,
   getCloudSession,
+  getResultArtifactUrl,
   isTauriRuntime,
   listBodySites,
   listCloudCaptures,
@@ -145,10 +146,12 @@ interface AppState {
   cloudDevicesLoading: boolean;
   bodySites: BodySiteSummary[];
   selectedBodySiteId: string;
+  cloudSiteFilterId: string;
   cloudCaptures: CloudCaptureSummary[];
   cloudCapturesError: string | null;
   cloudCapturesLoading: boolean;
   selectedResults: CaptureResultsResponse | null;
+  artifactUrls: Record<string, string>;
   resultsLoading: boolean;
   uploadingPath: string | null;
   captures: LocalCaptureEntry[];
@@ -181,10 +184,12 @@ const state: AppState = {
   cloudDevicesLoading: false,
   bodySites: [],
   selectedBodySiteId: "",
+  cloudSiteFilterId: "",
   cloudCaptures: [],
   cloudCapturesError: null,
   cloudCapturesLoading: false,
   selectedResults: null,
+  artifactUrls: {},
   resultsLoading: false,
   uploadingPath: null,
   captures: [...SAMPLE_LOCAL_CAPTURES],
@@ -823,16 +828,48 @@ async function handleAuthSubmit(
   }
 }
 
+function revokeArtifactUrls(): void {
+  for (const url of Object.values(state.artifactUrls)) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+  state.artifactUrls = {};
+}
+
+function artifactLabel(name: string): string {
+  switch (name) {
+    case "xpol_rgb":
+      return "Cross-Polarized RGB";
+    case "ppol_rgb":
+      return "Parallel-Polarized RGB";
+    case "specular":
+      return "Specular Map";
+    case "nir":
+      return "NIR (850 nm)";
+    case "fluorescence_405nm":
+      return "Fluorescence (405 nm)";
+    case "normal_map":
+      return "Surface Normals (PS)";
+    default:
+      return name.replaceAll("_", " ");
+  }
+}
+
 async function handleAuthLogout(): Promise<void> {
   try {
     await authLogout();
   } catch {
     // ignore
   }
+  revokeArtifactUrls();
   state.profile.authenticated = false;
   state.authUser = null;
   state.cloudDevices = [];
   state.bodySites = [];
+  state.cloudSiteFilterId = "";
   state.cloudCaptures = [];
   state.selectedResults = null;
   state.statusBanner = "Signed out.";
@@ -905,7 +942,7 @@ async function handleRefreshCloudCaptures(): Promise<void> {
   state.cloudCapturesError = null;
   render();
   try {
-    state.cloudCaptures = await listCloudCaptures();
+    state.cloudCaptures = await listCloudCaptures(state.cloudSiteFilterId || undefined);
   } catch (err) {
     state.cloudCapturesError =
       err instanceof Error ? err.message : "Failed to load cloud captures.";
@@ -934,11 +971,35 @@ async function handleUploadLocalCapture(path: string): Promise<void> {
 }
 
 async function handleViewCaptureResults(captureId: string): Promise<void> {
+  revokeArtifactUrls();
   state.resultsLoading = true;
   state.cloudCapturesError = null;
   render();
   try {
-    state.selectedResults = await getCaptureResults(captureId);
+    const resp = await getCaptureResults(captureId);
+    state.selectedResults = resp;
+
+    const urls: Record<string, string> = {};
+    const fetches: Promise<void>[] = [];
+    for (const r of resp.results) {
+      const names = Object.keys(r.artifacts_json ?? {});
+      for (const name of names) {
+        const key = `${r.id}:${name}`;
+        fetches.push(
+          getResultArtifactUrl(resp.capture.id, r.id, name)
+            .then((u) => {
+              urls[key] = u;
+            })
+            .catch(() => {
+              // ignore individual artifact load errors
+            })
+        );
+      }
+    }
+    if (fetches.length > 0) {
+      await Promise.all(fetches);
+      state.artifactUrls = urls;
+    }
   } catch (err) {
     state.cloudCapturesError =
       err instanceof Error ? err.message : "Failed to fetch analysis results.";
@@ -1638,7 +1699,20 @@ function renderCapturesView(): string {
       canCloud
         ? `
       <section class="card">
-        <h3>Cloud Captures</h3>
+        <div class="item-header" style="margin-bottom: 10px;">
+          <h3>Cloud Captures</h3>
+          <div class="row" style="max-width: 240px; width: 100%;">
+            <select id="cloud-site-filter" aria-label="Filter cloud captures by body site">
+              <option value="">All body sites</option>
+              ${state.bodySites
+                .map(
+                  (s) =>
+                    `<option value="${escapeHtml(s.id)}" ${s.id === state.cloudSiteFilterId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
         ${
           state.cloudCaptures.length === 0
             ? `<p class="muted">${state.cloudCapturesLoading ? "Loading cloud captures..." : "No captures uploaded to this server yet."}</p>`
@@ -1685,6 +1759,29 @@ function renderCapturesView(): string {
                               <span class="mono muted">${escapeHtml(r.pipeline_kind)} v${escapeHtml(r.pipeline_version)}</span>
                             </div>
                             ${r.error_message ? `<div class="alert err">${escapeHtml(r.error_message)}</div>` : ""}
+                            ${(() => {
+                              const artNames = Object.keys(r.artifacts_json ?? {});
+                              if (artNames.length === 0) return "";
+                              return `
+                                <div class="artifact-grid">
+                                  ${artNames
+                                    .map((name) => {
+                                      const url = state.artifactUrls[`${r.id}:${name}`];
+                                      return `
+                                        <figure class="artifact-card">
+                                          ${
+                                            url
+                                              ? `<img src="${escapeHtml(url)}" alt="${escapeHtml(artifactLabel(name))}" loading="lazy" />`
+                                              : `<div class="artifact-placeholder muted">Loading…</div>`
+                                          }
+                                          <figcaption>${escapeHtml(artifactLabel(name))}</figcaption>
+                                        </figure>
+                                      `;
+                                    })
+                                    .join("")}
+                                </div>
+                              `;
+                            })()}
                             ${
                               metricEntries.length > 0
                                 ? `<div class="kv-grid">${metricEntries
@@ -2079,6 +2176,11 @@ function bindEvents(): void {
 
   document.querySelector("#body-site-select")?.addEventListener("change", (ev) => {
     state.selectedBodySiteId = (ev.target as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#cloud-site-filter")?.addEventListener("change", (ev) => {
+    state.cloudSiteFilterId = (ev.target as HTMLSelectElement).value;
+    void handleRefreshCloudCaptures();
   });
 
   document.querySelector("#create-body-site-btn")?.addEventListener("click", () => {

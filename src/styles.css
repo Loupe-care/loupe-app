@@ -1211,3 +1211,43 @@ code {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.artifact-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+
+.artifact-card {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.artifact-card img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1124 / 1364;
+  object-fit: cover;
+  background: #0b0c0e;
+}
+
+.artifact-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 1124 / 1364;
+}
+
+.artifact-card figcaption {
+  padding: 6px 8px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+}
