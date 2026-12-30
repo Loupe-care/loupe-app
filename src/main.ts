@@ -1681,7 +1681,7 @@ function renderCapturesView(): string {
                         return `
                           <div style="margin-top: 10px;">
                             <div class="row" style="margin-bottom: 6px;">
-                              <span class="tag ${r.status === "completed" ? "ok" : r.status === "failed" ? "err" : "warn"}">${escapeHtml(r.status)}</span>
+                              <span class="tag ${r.status === "succeeded" || r.status === "completed" ? "ok" : r.status === "failed" ? "err" : "warn"}">${escapeHtml(r.status)}</span>
                               <span class="mono muted">${escapeHtml(r.pipeline_kind)} v${escapeHtml(r.pipeline_version)}</span>
                             </div>
                             ${r.error_message ? `<div class="alert err">${escapeHtml(r.error_message)}</div>` : ""}
