@@ -2,8 +2,14 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PKT_FLAG_RAW_CFA,
+  type BodySiteSummary,
   type BurstCaptureSummary,
   type BurstReceivedEvent,
+  type CaptureResultsResponse,
+  type CaptureUploadResponse,
+  type CloudCaptureSummary,
+  type CloudDeviceSummary,
+  type CloudSessionView,
   type DeviceConfig,
   type DeviceHelloAck,
   type DeviceSessionStateEvent,
@@ -12,6 +18,7 @@ import {
   type LocalCaptureEntry,
   type PreviewFramePacket,
   type ServerCapabilities,
+  type UserSummary,
   type VerificationReport,
 } from "./types";
 
@@ -231,6 +238,252 @@ export async function listLocalCaptures(
   }
 
   return SAMPLE_LOCAL_CAPTURES;
+}
+
+// ============================================================================
+// Cloud / Self-Hosted Server API (Tauri IPC + Browser fetch fallback)
+// ============================================================================
+
+const BROWSER_SESSION_KEY = "loupe.browserCloudSession";
+
+interface BrowserSession {
+  server_url: string;
+  access_token: string | null;
+  refresh_token: string | null;
+  user: UserSummary | null;
+}
+
+function readBrowserSession(): BrowserSession {
+  try {
+    const raw = localStorage.getItem(BROWSER_SESSION_KEY);
+    if (raw) return JSON.parse(raw) as BrowserSession;
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    server_url: "https://cloud.loupe.care",
+    access_token: null,
+    refresh_token: null,
+    user: null,
+  };
+}
+
+function writeBrowserSession(s: BrowserSession): CloudSessionView {
+  try {
+    localStorage.setItem(BROWSER_SESSION_KEY, JSON.stringify(s));
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    server_url: s.server_url,
+    authenticated: Boolean(s.access_token),
+    user: s.user,
+  };
+}
+
+async function browserFetchJson<T>(
+  path: string,
+  init: RequestInit = {},
+  overrideUrl?: string
+): Promise<T> {
+  const sess = readBrowserSession();
+  const base = (overrideUrl ?? sess.server_url).trim().replace(/\/+$/, "");
+  const headers = new Headers(init.headers ?? {});
+  headers.set("Accept", "application/json");
+  if (sess.access_token && !overrideUrl) {
+    headers.set("Authorization", `Bearer ${sess.access_token}`);
+  }
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const res = await fetch(`${base}${path}`, { ...init, headers });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function getCloudSession(): Promise<CloudSessionView> {
+  if (isTauriRuntime()) {
+    return invoke<CloudSessionView>("get_cloud_session");
+  }
+  const s = readBrowserSession();
+  return { server_url: s.server_url, authenticated: Boolean(s.access_token), user: s.user };
+}
+
+export async function authRegister(
+  serverUrl: string,
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<CloudSessionView> {
+  const normalized = serverUrl.trim().replace(/\/+$/, "");
+  if (isTauriRuntime()) {
+    return invoke<CloudSessionView>("auth_register", {
+      serverUrl: normalized,
+      email: email.trim(),
+      password,
+      displayName: displayName?.trim() || null,
+    });
+  }
+  const data = await browserFetchJson<{
+    user: UserSummary;
+    access_token: string;
+    refresh_token: string;
+  }>(
+    "/api/v1/auth/register",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        email: email.trim(),
+        password,
+        display_name: displayName?.trim() || undefined,
+      }),
+    },
+    normalized
+  );
+  return writeBrowserSession({
+    server_url: normalized,
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    user: data.user,
+  });
+}
+
+export async function authLogin(
+  serverUrl: string,
+  email: string,
+  password: string
+): Promise<CloudSessionView> {
+  const normalized = serverUrl.trim().replace(/\/+$/, "");
+  if (isTauriRuntime()) {
+    return invoke<CloudSessionView>("auth_login", {
+      serverUrl: normalized,
+      email: email.trim(),
+      password,
+    });
+  }
+  const data = await browserFetchJson<{
+    user: UserSummary;
+    access_token: string;
+    refresh_token: string;
+  }>(
+    "/api/v1/auth/login",
+    {
+      method: "POST",
+      body: JSON.stringify({ email: email.trim(), password }),
+    },
+    normalized
+  );
+  return writeBrowserSession({
+    server_url: normalized,
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    user: data.user,
+  });
+}
+
+export async function authLogout(): Promise<CloudSessionView> {
+  if (isTauriRuntime()) {
+    return invoke<CloudSessionView>("auth_logout");
+  }
+  const prev = readBrowserSession();
+  return writeBrowserSession({
+    server_url: prev.server_url,
+    access_token: null,
+    refresh_token: null,
+    user: null,
+  });
+}
+
+export async function authMe(): Promise<UserSummary> {
+  if (isTauriRuntime()) {
+    return invoke<UserSummary>("auth_me");
+  }
+  return browserFetchJson<UserSummary>("/api/v1/auth/me");
+}
+
+export async function listCloudDevices(): Promise<CloudDeviceSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke<CloudDeviceSummary[]>("list_cloud_devices");
+  }
+  return browserFetchJson<CloudDeviceSummary[]>("/api/v1/devices");
+}
+
+export async function unlinkCloudDevice(
+  deviceId: string,
+  password: string
+): Promise<CloudDeviceSummary> {
+  if (isTauriRuntime()) {
+    return invoke<CloudDeviceSummary>("unlink_cloud_device", {
+      deviceId,
+      password,
+    });
+  }
+  return browserFetchJson<CloudDeviceSummary>(
+    `/api/v1/devices/${encodeURIComponent(deviceId)}/unlink`,
+    {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }
+  );
+}
+
+export async function listBodySites(): Promise<BodySiteSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke<BodySiteSummary[]>("list_body_sites");
+  }
+  return browserFetchJson<BodySiteSummary[]>("/api/v1/body-sites");
+}
+
+export async function createBodySite(
+  label: string,
+  notes?: string
+): Promise<BodySiteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<BodySiteSummary>("create_body_site", {
+      label: label.trim(),
+      notes: notes?.trim() || null,
+    });
+  }
+  return browserFetchJson<BodySiteSummary>("/api/v1/body-sites", {
+    method: "POST",
+    body: JSON.stringify({ label: label.trim(), notes: notes?.trim() || null }),
+  });
+}
+
+export async function uploadCaptureFile(
+  path: string,
+  bodySiteId?: string
+): Promise<CaptureUploadResponse> {
+  if (isTauriRuntime()) {
+    return invoke<CaptureUploadResponse>("upload_capture_file", {
+      path,
+      bodySiteId: bodySiteId?.trim() || null,
+    });
+  }
+  throw new Error(
+    "Uploading local .loupe files from disk requires the Tauri desktop/mobile runtime."
+  );
+}
+
+export async function listCloudCaptures(): Promise<CloudCaptureSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke<CloudCaptureSummary[]>("list_cloud_captures");
+  }
+  return browserFetchJson<CloudCaptureSummary[]>("/api/v1/captures");
+}
+
+export async function getCaptureResults(
+  captureId: string
+): Promise<CaptureResultsResponse> {
+  if (isTauriRuntime()) {
+    return invoke<CaptureResultsResponse>("get_capture_results", { captureId });
+  }
+  return browserFetchJson<CaptureResultsResponse>(
+    `/api/v1/captures/${encodeURIComponent(captureId)}/results`
+  );
 }
 
 export const SAMPLE_LOCAL_CAPTURES: LocalCaptureEntry[] = [

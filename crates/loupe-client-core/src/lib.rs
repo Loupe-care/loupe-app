@@ -16,8 +16,9 @@ pub mod lcal;
 
 pub use archive::{CaptureManifest, FrameEntry, LoupeArchive, Telemetry, VerificationReport};
 pub use client::{
-    AuthTokens, CaptureSummary, DeviceChallenge, DeviceClaimRequest, DeviceSummary,
-    LoupeServerClient, ServerCapabilities, ServerProfile, DEFAULT_SERVER_URL,
+    AnalysisResultSummary, AuthTokens, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
+    CaptureUploadResponse, DeviceChallenge, DeviceClaimRequest, DeviceSummary, LoupeServerClient,
+    ServerCapabilities, ServerProfile, UserSummary, DEFAULT_SERVER_URL,
 };
 pub use crypto::{
     build_auth_challenge_message, canonical_cert_payload, sha256_hex,

@@ -1,14 +1,25 @@
 import "./styles.css";
 import {
+  authLogin,
+  authLogout,
+  authRegister,
   connectDevice,
+  createBodySite,
   disconnectDevice,
   discoverServer,
+  getCaptureResults,
+  getCloudSession,
   isTauriRuntime,
+  listBodySites,
+  listCloudCaptures,
+  listCloudDevices,
   listLocalCaptures,
   SAMPLE_LOCAL_CAPTURES,
   setDeviceConfig,
   subscribeDeviceEvents,
   triggerBurstCapture,
+  unlinkCloudDevice,
+  uploadCaptureFile,
   verifyLoupeArchive,
 } from "./bridge";
 import {
@@ -36,22 +47,26 @@ import {
   WIRE_XPORT_USB,
   WIRE_XPORT_WIFI,
   type AppTab,
+  type BodySiteSummary,
   type BurstCaptureSummary,
   type BurstReceivedEvent,
+  type CaptureResultsResponse,
+  type CloudCaptureSummary,
+  type CloudDeviceSummary,
   type DeviceConfig,
   type DeviceHelloAck,
   type DeviceStatusEvent,
   type DeviceTelemetryEvent,
   type LocalCaptureEntry,
-  type LoupeDevice,
   type PreviewFramePacket,
   type ServerCapabilities,
   type ServerProfile,
+  type UserSummary,
   type VerificationReport,
 } from "./types";
 
 const DEFAULT_CLOUD_URL = "https://cloud.loupe.care";
-const LOCAL_SELF_HOST_URL = "http://localhost:8000";
+const LOCAL_SELF_HOST_URL = "http://localhost:8080";
 const DEFAULT_WIFI_ADDR = "10.19.96.1:5050";
 
 interface ScanState {
@@ -118,10 +133,24 @@ interface AppState {
   tab: AppTab;
   themeMode: ThemeMode;
   profile: ServerProfile;
+  authMode: "login" | "register";
+  authUser: UserSummary | null;
+  authError: string | null;
+  authBusy: boolean;
   capabilities: ServerCapabilities | null;
   discoveryStatus: string | null;
   discoveryError: string | null;
-  devices: LoupeDevice[];
+  cloudDevices: CloudDeviceSummary[];
+  cloudDevicesError: string | null;
+  cloudDevicesLoading: boolean;
+  bodySites: BodySiteSummary[];
+  selectedBodySiteId: string;
+  cloudCaptures: CloudCaptureSummary[];
+  cloudCapturesError: string | null;
+  cloudCapturesLoading: boolean;
+  selectedResults: CaptureResultsResponse | null;
+  resultsLoading: boolean;
+  uploadingPath: string | null;
   captures: LocalCaptureEntry[];
   capturesDir: string;
   verifyPathInput: string;
@@ -140,41 +169,24 @@ const state: AppState = {
     authenticated: false,
     localOnlyMode: false,
   },
-  capabilities: {
-    server_version: "1.0.0",
-    loupe_core_version: "1.0.0",
-    storage_mode: "s3",
-    ai_feedback_enabled: true,
-    registration_open: true,
-  },
+  authMode: "login",
+  authUser: null,
+  authError: null,
+  authBusy: false,
+  capabilities: null,
   discoveryStatus: null,
   discoveryError: null,
-  devices: [
-    {
-      id: "dev-001",
-      serial: "LOUPE-D2-000142",
-      nickname: "Studio Loupe (Primary)",
-      hwRev: "Loupe-Main-RevE",
-      firmwareVersion: "0.1.0",
-      lcalSha256: "a3f1c8e29b0d4c61",
-      transport: "USB-C",
-      batteryMv: 3980,
-      claimed: true,
-      lastSeenCounter: 42,
-    },
-    {
-      id: "dev-002",
-      serial: "LOUPE-DK-0001",
-      nickname: "STM32N6570-DK Bench Unit",
-      hwRev: "STM32N6570-DK",
-      firmwareVersion: "0.1.0",
-      lcalSha256: "7b2e09aa41c85d30",
-      transport: "USB-C",
-      batteryMv: 4000,
-      claimed: false,
-      lastSeenCounter: 9,
-    },
-  ],
+  cloudDevices: [],
+  cloudDevicesError: null,
+  cloudDevicesLoading: false,
+  bodySites: [],
+  selectedBodySiteId: "",
+  cloudCaptures: [],
+  cloudCapturesError: null,
+  cloudCapturesLoading: false,
+  selectedResults: null,
+  resultsLoading: false,
+  uploadingPath: null,
   captures: [...SAMPLE_LOCAL_CAPTURES],
   capturesDir: "~/Loupe/captures",
   verifyPathInput: "",
@@ -752,6 +764,190 @@ async function handleVerifyArchivePath(path: string): Promise<void> {
   render();
 }
 
+async function refreshCloudData(): Promise<void> {
+  if (!state.profile.authenticated || state.profile.localOnlyMode) return;
+  await Promise.all([
+    handleRefreshCloudDevices(),
+    handleRefreshBodySites(),
+    handleRefreshCloudCaptures(),
+  ]);
+}
+
+async function hydrateCloudSession(): Promise<void> {
+  try {
+    const sess = await getCloudSession();
+    if (sess.server_url) {
+      state.profile.serverUrl = sess.server_url;
+    }
+    state.profile.authenticated = sess.authenticated;
+    state.authUser = sess.user;
+    state.profile.email = sess.user?.email ?? null;
+    if (sess.authenticated) {
+      await refreshCloudData();
+    }
+    render();
+  } catch {
+    // ignore initial hydration errors
+  }
+}
+
+async function handleAuthSubmit(
+  email: string,
+  password: string,
+  displayName?: string
+): Promise<void> {
+  state.authBusy = true;
+  state.authError = null;
+  state.statusBanner = null;
+  render();
+
+  try {
+    const sess =
+      state.authMode === "register"
+        ? await authRegister(state.profile.serverUrl, email, password, displayName)
+        : await authLogin(state.profile.serverUrl, email, password);
+    state.profile.serverUrl = sess.server_url;
+    state.profile.authenticated = sess.authenticated;
+    state.authUser = sess.user;
+    state.profile.email = sess.user?.email ?? email;
+    state.statusBanner =
+      state.authMode === "register"
+        ? `Account created and signed in as ${state.profile.email}.`
+        : `Signed in as ${state.profile.email}.`;
+    await refreshCloudData();
+  } catch (err) {
+    state.authError = err instanceof Error ? err.message : "Authentication failed.";
+  } finally {
+    state.authBusy = false;
+    render();
+  }
+}
+
+async function handleAuthLogout(): Promise<void> {
+  try {
+    await authLogout();
+  } catch {
+    // ignore
+  }
+  state.profile.authenticated = false;
+  state.authUser = null;
+  state.cloudDevices = [];
+  state.bodySites = [];
+  state.cloudCaptures = [];
+  state.selectedResults = null;
+  state.statusBanner = "Signed out.";
+  render();
+}
+
+async function handleRefreshCloudDevices(): Promise<void> {
+  if (!state.profile.authenticated) return;
+  state.cloudDevicesLoading = true;
+  state.cloudDevicesError = null;
+  render();
+  try {
+    state.cloudDevices = await listCloudDevices();
+  } catch (err) {
+    state.cloudDevicesError =
+      err instanceof Error ? err.message : "Failed to load devices.";
+  } finally {
+    state.cloudDevicesLoading = false;
+    render();
+  }
+}
+
+async function handleUnlinkCloudDevice(deviceId: string): Promise<void> {
+  const password = window.prompt("Confirm your account password to unlink this instrument:");
+  if (!password) return;
+  try {
+    const dev = await unlinkCloudDevice(deviceId, password);
+    state.statusBanner = `Unlinked ${dev.serial_number} from your account.`;
+    await handleRefreshCloudDevices();
+  } catch (err) {
+    state.cloudDevicesError =
+      err instanceof Error ? err.message : "Failed to unlink device.";
+    render();
+  }
+}
+
+async function handleRefreshBodySites(): Promise<void> {
+  if (!state.profile.authenticated) return;
+  try {
+    state.bodySites = await listBodySites();
+    if (
+      state.selectedBodySiteId &&
+      !state.bodySites.some((s) => s.id === state.selectedBodySiteId)
+    ) {
+      state.selectedBodySiteId = "";
+    }
+  } catch {
+    // ignore non-critical refresh error
+  }
+}
+
+async function handleCreateBodySite(label: string, notes?: string): Promise<void> {
+  const trimmed = label.trim();
+  if (!trimmed) return;
+  try {
+    const created = await createBodySite(trimmed, notes);
+    state.bodySites = [created, ...state.bodySites];
+    state.selectedBodySiteId = created.id;
+    state.statusBanner = `Created body site "${created.label}".`;
+  } catch (err) {
+    state.cloudCapturesError =
+      err instanceof Error ? err.message : "Failed to create body site.";
+  }
+  render();
+}
+
+async function handleRefreshCloudCaptures(): Promise<void> {
+  if (!state.profile.authenticated) return;
+  state.cloudCapturesLoading = true;
+  state.cloudCapturesError = null;
+  render();
+  try {
+    state.cloudCaptures = await listCloudCaptures();
+  } catch (err) {
+    state.cloudCapturesError =
+      err instanceof Error ? err.message : "Failed to load cloud captures.";
+  } finally {
+    state.cloudCapturesLoading = false;
+    render();
+  }
+}
+
+async function handleUploadLocalCapture(path: string): Promise<void> {
+  state.uploadingPath = path;
+  state.cloudCapturesError = null;
+  render();
+  try {
+    const resp = await uploadCaptureFile(path, state.selectedBodySiteId || undefined);
+    state.statusBanner = `Uploaded capture #${resp.capture.capture_counter} (job #${resp.job_id} queued).`;
+    await handleRefreshCloudCaptures();
+    await handleViewCaptureResults(resp.capture.id);
+  } catch (err) {
+    state.cloudCapturesError =
+      err instanceof Error ? err.message : "Upload failed.";
+  } finally {
+    state.uploadingPath = null;
+    render();
+  }
+}
+
+async function handleViewCaptureResults(captureId: string): Promise<void> {
+  state.resultsLoading = true;
+  state.cloudCapturesError = null;
+  render();
+  try {
+    state.selectedResults = await getCaptureResults(captureId);
+  } catch (err) {
+    state.cloudCapturesError =
+      err instanceof Error ? err.message : "Failed to fetch analysis results.";
+  } finally {
+    state.resultsLoading = false;
+    render();
+  }
+}
+
 function renderThemeIcon(theme: "light" | "dark"): string {
   if (theme === "dark") {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
@@ -829,7 +1025,7 @@ function renderNav(): string {
     {
       id: "devices",
       label: "Devices",
-      count: state.devices.length,
+      count: state.cloudDevices.length + (state.scan.connection === "connected" ? 1 : 0),
       icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><circle cx="12" cy="11" r="3"/><path d="M10 17h4"/></svg>`,
     },
     {
@@ -1130,7 +1326,7 @@ function renderAuthView(): string {
       </section>
 
       <section class="card">
-        <h2>Account Sign In</h2>
+        <h2>${state.authMode === "register" ? "Create Account" : "Account Sign In"}</h2>
         <p class="subtitle">
           ${
             state.profile.localOnlyMode
@@ -1139,7 +1335,33 @@ function renderAuthView(): string {
           }
         </p>
 
+        ${
+          !state.profile.authenticated && !state.profile.localOnlyMode
+            ? `
+          <div class="row" style="margin-bottom: 12px;">
+            <button type="button" id="auth-mode-login" class="btn compact ${state.authMode === "login" ? "" : "secondary"}">Sign In</button>
+            <button type="button" id="auth-mode-register" class="btn compact ${state.authMode === "register" ? "" : "secondary"}">Create Account</button>
+          </div>
+        `
+            : ""
+        }
+
         <form id="login-form">
+          ${
+            state.authMode === "register" && !state.profile.authenticated
+              ? `
+            <div class="field">
+              <label for="display-name-input">Display Name (optional)</label>
+              <input
+                id="display-name-input"
+                type="text"
+                placeholder="Dr. Ada Lovelace"
+                ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
+              />
+            </div>
+          `
+              : ""
+          }
           <div class="field">
             <label for="email-input">Email</label>
             <input
@@ -1147,7 +1369,7 @@ function renderAuthView(): string {
               type="email"
               value="${escapeHtml(state.profile.email ?? "")}"
               placeholder="researcher@example.com"
-              ${state.profile.localOnlyMode ? "disabled" : ""}
+              ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
               required
             />
           </div>
@@ -1157,13 +1379,22 @@ function renderAuthView(): string {
               id="password-input"
               type="password"
               placeholder="••••••••••••"
-              ${state.profile.localOnlyMode ? "disabled" : ""}
+              minlength="8"
+              ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
               required
             />
           </div>
           <div class="row">
-            <button type="submit" class="btn" ${state.profile.localOnlyMode ? "disabled" : ""}>
-              ${state.profile.authenticated ? "Re-Authenticate" : "Sign In"}
+            <button type="submit" class="btn" ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}>
+              ${
+                state.authBusy
+                  ? "Working..."
+                  : state.authMode === "register"
+                    ? "Create Account"
+                    : state.profile.authenticated
+                      ? "Re-Authenticate"
+                      : "Sign In"
+              }
             </button>
             ${
               state.profile.authenticated
@@ -1173,11 +1404,13 @@ function renderAuthView(): string {
           </div>
         </form>
 
+        ${state.authError ? `<div class="alert err" style="margin-top: 12px;">${escapeHtml(state.authError)}</div>` : ""}
         ${
           state.profile.authenticated
-            ? `<div class="alert ok" style="margin-top: 12px;">Signed in as <strong>${escapeHtml(
-                state.profile.email ?? ""
-              )}</strong></div>`
+            ? `<div class="alert ok" style="margin-top: 12px;">
+                Signed in as <strong>${escapeHtml(state.authUser?.email ?? state.profile.email ?? "")}</strong>
+                ${state.authUser ? ` · ${escapeHtml(state.authUser.role)} (${escapeHtml(state.authUser.subscription_tier)})` : ""}
+              </div>`
             : ""
         }
       </section>
@@ -1186,69 +1419,102 @@ function renderAuthView(): string {
 }
 
 function renderDevicesView(): string {
+  const localConnected = state.scan.connection === "connected" && state.scan.hello;
   return `
     <div class="section-head">
       <div>
         <span class="eyebrow">Hardware Registry · PKA Challenge-Response</span>
         <h1>Linked Instruments</h1>
       </div>
-      <span class="tag cobalt">1:N Account Binding</span>
+      <div class="row">
+        <span class="tag cobalt">1:N Account Binding</span>
+        ${
+          state.profile.authenticated && !state.profile.localOnlyMode
+            ? `<button id="refresh-cloud-devices-btn" class="btn secondary compact" type="button" ${state.cloudDevicesLoading ? "disabled" : ""}>
+                ${state.cloudDevicesLoading ? "Refreshing..." : "Refresh"}
+              </button>`
+            : ""
+        }
+      </div>
     </div>
 
+    ${
+      localConnected
+        ? `
+      <section class="card" style="margin-bottom: 14px;">
+        <div class="item-header">
+          <div>
+            <strong>Connected Local Instrument</strong>
+            <div class="mono muted">${escapeHtml(localConnected.serial)} · fw v${escapeHtml(localConnected.fw_ver)}</div>
+          </div>
+          <span class="tag ok">${state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} Live</span>
+        </div>
+      </section>
+    `
+        : ""
+    }
+
     <section class="card">
-      <div class="ledger">
-        ${state.devices
-          .map((d) => {
-            const transportClass =
-              d.transport === "USB-C" || d.transport === "Wi-Fi" ? "ok" : "warn";
-            return `
-              <div class="ledger-row">
-                <div class="item-header">
-                  <div>
-                    <strong>${escapeHtml(d.nickname)}</strong>
-                    <div class="mono muted">${escapeHtml(d.serial)}</div>
+      <h3>Cloud-Claimed Instruments</h3>
+      ${state.cloudDevicesError ? `<div class="alert err" style="margin-bottom: 12px;">${escapeHtml(state.cloudDevicesError)}</div>` : ""}
+      ${
+        !state.profile.authenticated || state.profile.localOnlyMode
+          ? `<p class="muted">Sign in on the <strong>Server</strong> tab to list and manage devices linked to your Loupe server.</p>`
+          : state.cloudDevices.length === 0
+            ? `<p class="muted">${state.cloudDevicesLoading ? "Loading devices..." : "No devices are currently claimed to this account."}</p>`
+            : `
+        <div class="ledger">
+          ${state.cloudDevices
+            .map((d) => {
+              return `
+                <div class="ledger-row">
+                  <div class="item-header">
+                    <div>
+                      <strong>${escapeHtml(d.nickname ?? d.serial_number)}</strong>
+                      <div class="mono muted">${escapeHtml(d.serial_number)}</div>
+                    </div>
+                    <div class="row">
+                      <span class="tag ${d.qc_passed ? "ok" : "warn"}">${escapeHtml(d.lifecycle_status)}</span>
+                    </div>
                   </div>
+
+                  <div class="kv-grid">
+                    <div><span class="k">Hardware Rev</span><span class="v">${escapeHtml(d.hw_rev)}</span></div>
+                    <div><span class="k">Firmware</span><span class="v">${escapeHtml(d.firmware_version ?? "—")}</span></div>
+                    <div><span class="k">LCAL SHA-256</span><span class="v">${escapeHtml(d.lcal_sha256.slice(0, 16))}…</span></div>
+                    <div><span class="k">Counter</span><span class="v">#${d.last_counter}</span></div>
+                  </div>
+
                   <div class="row">
-                    <span class="tag ${transportClass}">${escapeHtml(d.transport)}</span>
-                    <span class="status-inline ${d.claimed ? "ok" : "warn"}">
-                      <span class="status-dot"></span>
-                      <span>${d.claimed ? "Claimed" : "Unclaimed"}</span>
-                    </span>
+                    <button class="btn danger compact" data-unlink-cloud-device="${escapeHtml(d.id)}">Unlink Instrument</button>
                   </div>
                 </div>
-
-                <div class="kv-grid">
-                  <div><span class="k">Hardware Rev</span><span class="v">${escapeHtml(d.hwRev)}</span></div>
-                  <div><span class="k">Firmware</span><span class="v">v${escapeHtml(d.firmwareVersion)}</span></div>
-                  <div><span class="k">LCAL SHA-256</span><span class="v">${escapeHtml(d.lcalSha256)}…</span></div>
-                  <div><span class="k">Battery</span><span class="v">${d.batteryMv} mV</span></div>
-                  <div><span class="k">Counter</span><span class="v">#${d.lastSeenCounter}</span></div>
-                </div>
-
-                <div class="row">
-                  ${
-                    d.claimed
-                      ? `<button class="btn danger compact" data-unlink-device="${d.id}">Unlink Instrument</button>`
-                      : `<button class="btn compact" data-claim-device="${d.id}">Claim via PKA</button>`
-                  }
-                </div>
-              </div>
-            `;
-          })
-          .join("")}
-      </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      }
     </section>
   `;
 }
 
 function renderCapturesView(): string {
+  const canCloud = state.profile.authenticated && !state.profile.localOnlyMode;
   return `
     <div class="section-head">
       <div>
         <span class="eyebrow">Proof-of-Skincare · Cryptographic Provenance</span>
         <h1>Capture Archive</h1>
       </div>
-      <button id="refresh-captures-btn" class="btn secondary compact" type="button">Rescan Local</button>
+      <div class="row">
+        <button id="refresh-captures-btn" class="btn secondary compact" type="button">Rescan Local</button>
+        ${
+          canCloud
+            ? `<button id="refresh-cloud-captures-btn" class="btn secondary compact" type="button" ${state.cloudCapturesLoading ? "disabled" : ""}>Refresh Cloud</button>`
+            : ""
+        }
+      </div>
     </div>
 
     <section class="card">
@@ -1281,14 +1547,39 @@ function renderCapturesView(): string {
       ${state.verifyError ? `<div class="alert err">${escapeHtml(state.verifyError)}</div>` : ""}
     </section>
 
+    ${
+      canCloud
+        ? `
+      <section class="card">
+        <h3>Body Site Tagging</h3>
+        <div class="row" style="margin-bottom: 10px;">
+          <select id="body-site-select" style="flex: 1; min-width: 180px;">
+            <option value="">No body site selected</option>
+            ${state.bodySites
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}" ${s.id === state.selectedBodySiteId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
+              )
+              .join("")}
+          </select>
+          <input id="new-body-site-input" type="text" style="flex: 1; min-width: 160px;" placeholder="New body site (e.g. Left Cheek)" />
+          <button id="create-body-site-btn" class="btn secondary compact" type="button">Add Site</button>
+        </div>
+        ${state.cloudCapturesError ? `<div class="alert err">${escapeHtml(state.cloudCapturesError)}</div>` : ""}
+      </section>
+    `
+        : ""
+    }
+
     <section class="card">
-      <h3>Timeline Ledger</h3>
+      <h3>Local Archive Ledger</h3>
       <div class="ledger">
         ${state.captures
           .map((c) => {
             const status = c.verified
               ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
               : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
+            const isUploading = state.uploadingPath === c.path;
             return `
               <div class="ledger-row">
                 <div class="item-header">
@@ -1296,7 +1587,16 @@ function renderCapturesView(): string {
                     <strong class="mono">${escapeHtml(c.filename)}</strong>
                     <div class="muted">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)}</div>
                   </div>
-                  ${status}
+                  <div class="row">
+                    ${status}
+                    ${
+                      canCloud && c.verified
+                        ? `<button class="btn compact" type="button" data-upload-capture="${escapeHtml(c.path)}" ${isUploading ? "disabled" : ""}>
+                            ${isUploading ? "Uploading..." : "Upload to Server"}
+                          </button>`
+                        : ""
+                    }
+                  </div>
                 </div>
 
                 <div class="verify-chain">
@@ -1333,6 +1633,88 @@ function renderCapturesView(): string {
           .join("")}
       </div>
     </section>
+
+    ${
+      canCloud
+        ? `
+      <section class="card">
+        <h3>Cloud Captures</h3>
+        ${
+          state.cloudCaptures.length === 0
+            ? `<p class="muted">${state.cloudCapturesLoading ? "Loading cloud captures..." : "No captures uploaded to this server yet."}</p>`
+            : `
+          <div class="ledger">
+            ${state.cloudCaptures
+              .map(
+                (cc) => `
+              <div class="ledger-row">
+                <div class="item-header">
+                  <div>
+                    <strong class="mono">Counter #${cc.capture_counter}</strong>
+                    <div class="muted">${escapeHtml(cc.captured_at_utc)} · ${formatBytes(cc.archive_size_bytes)}</div>
+                  </div>
+                  <div class="row">
+                    <span class="tag ${cc.signature_verified ? "ok" : "err"}">${cc.signature_verified ? "Verified" : "Unverified"}</span>
+                    <button class="btn secondary compact" type="button" data-view-results="${escapeHtml(cc.id)}">View Results</button>
+                  </div>
+                </div>
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        `
+        }
+        ${
+          state.resultsLoading
+            ? `<p class="muted" style="margin-top: 10px;">Loading analysis results...</p>`
+            : state.selectedResults
+              ? `
+            <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+              <h4>Analysis Results · Capture #${state.selectedResults.capture.capture_counter}</h4>
+              ${
+                state.selectedResults.results.length === 0
+                  ? `<p class="muted">No analysis results recorded yet.</p>`
+                  : state.selectedResults.results
+                      .map((r) => {
+                        const metricEntries = Object.entries(r.metrics_json ?? {});
+                        return `
+                          <div style="margin-top: 10px;">
+                            <div class="row" style="margin-bottom: 6px;">
+                              <span class="tag ${r.status === "completed" ? "ok" : r.status === "failed" ? "err" : "warn"}">${escapeHtml(r.status)}</span>
+                              <span class="mono muted">${escapeHtml(r.pipeline_kind)} v${escapeHtml(r.pipeline_version)}</span>
+                            </div>
+                            ${r.error_message ? `<div class="alert err">${escapeHtml(r.error_message)}</div>` : ""}
+                            ${
+                              metricEntries.length > 0
+                                ? `<div class="kv-grid">${metricEntries
+                                    .map(
+                                      ([k, v]) =>
+                                        `<div><span class="k">${escapeHtml(k)}</span><span class="v">${escapeHtml(
+                                          typeof v === "object" ? JSON.stringify(v) : String(v)
+                                        )}</span></div>`
+                                    )
+                                    .join("")}</div>`
+                                : `<p class="muted">Metrics pending worker completion.</p>`
+                            }
+                            ${
+                              r.ai_feedback_md
+                                ? `<div class="alert ok" style="margin-top: 8px;">${escapeHtml(r.ai_feedback_md)}</div>`
+                                : ""
+                            }
+                          </div>
+                        `;
+                      })
+                      .join("")
+              }
+            </div>
+          `
+              : ""
+        }
+      </section>
+    `
+        : ""
+    }
   `;
 }
 
@@ -1646,50 +2028,78 @@ function bindEvents(): void {
     void handleDiscoverServer(LOCAL_SELF_HOST_URL);
   });
 
+  document.querySelector("#auth-mode-login")?.addEventListener("click", () => {
+    state.authMode = "login";
+    state.authError = null;
+    render();
+  });
+
+  document.querySelector("#auth-mode-register")?.addEventListener("click", () => {
+    state.authMode = "register";
+    state.authError = null;
+    render();
+  });
+
   const loginForm = document.querySelector<HTMLFormElement>("#login-form");
   loginForm?.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const email = document.querySelector<HTMLInputElement>("#email-input")?.value.trim();
-    if (!email) return;
-    state.profile.email = email;
-    state.profile.authenticated = true;
-    state.statusBanner = `Authenticated session active for ${email}.`;
-    render();
+    const password = document.querySelector<HTMLInputElement>("#password-input")?.value ?? "";
+    const displayName = document.querySelector<HTMLInputElement>("#display-name-input")?.value;
+    if (!email || !password) return;
+    const urlInput = document.querySelector<HTMLInputElement>("#server-url-input");
+    if (urlInput && urlInput.value.trim()) {
+      state.profile.serverUrl = urlInput.value.trim();
+    }
+    void handleAuthSubmit(email, password, displayName);
   });
 
   document.querySelector("#signout-btn")?.addEventListener("click", () => {
-    state.profile.authenticated = false;
-    state.statusBanner = "Signed out.";
-    render();
+    void handleAuthLogout();
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-claim-device]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = btn.dataset.claimDevice;
-      const dev = state.devices.find((d) => d.id === id);
-      if (dev) {
-        dev.claimed = true;
-        dev.lastSeenCounter += 1;
-        state.statusBanner = `Claimed ${dev.serial} via PKA challenge-response (counter #${dev.lastSeenCounter}).`;
-        render();
-      }
-    });
+  document.querySelector("#refresh-cloud-devices-btn")?.addEventListener("click", () => {
+    void handleRefreshCloudDevices();
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-unlink-device]").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>("[data-unlink-cloud-device]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const id = btn.dataset.unlinkDevice;
-      const dev = state.devices.find((d) => d.id === id);
-      if (dev) {
-        dev.claimed = false;
-        state.statusBanner = `Unlinked ${dev.serial} from account.`;
-        render();
-      }
+      const id = btn.dataset.unlinkCloudDevice;
+      if (id) void handleUnlinkCloudDevice(id);
     });
   });
 
   document.querySelector("#refresh-captures-btn")?.addEventListener("click", () => {
     void handleRefreshCaptures();
+  });
+
+  document.querySelector("#refresh-cloud-captures-btn")?.addEventListener("click", () => {
+    void handleRefreshCloudCaptures();
+  });
+
+  document.querySelector("#body-site-select")?.addEventListener("change", (ev) => {
+    state.selectedBodySiteId = (ev.target as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#create-body-site-btn")?.addEventListener("click", () => {
+    const input = document.querySelector<HTMLInputElement>("#new-body-site-input");
+    if (input && input.value.trim()) {
+      void handleCreateBodySite(input.value);
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-upload-capture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const path = btn.dataset.uploadCapture;
+      if (path) void handleUploadLocalCapture(path);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-view-results]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.viewResults;
+      if (id) void handleViewCaptureResults(id);
+    });
   });
 
   document.querySelector("#verify-archive-btn")?.addEventListener("click", () => {
@@ -1735,3 +2145,4 @@ window.addEventListener("beforeunload", () => {
 
 render();
 dismissLaunchSplash();
+void hydrateCloudSession();

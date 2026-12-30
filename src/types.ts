@@ -11,6 +11,86 @@ export interface ServerCapabilities {
   storage_mode: string;
   ai_feedback_enabled: boolean;
   registration_open: boolean;
+  ops_enabled?: boolean;
+}
+
+export interface UserSummary {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: string;
+  subscription_tier: string;
+  subscription_status: string;
+  created_at: string;
+}
+
+export interface CloudSessionView {
+  server_url: string;
+  authenticated: boolean;
+  user: UserSummary | null;
+}
+
+export interface CloudDeviceSummary {
+  id: string;
+  serial_number: string;
+  hw_rev: string;
+  lcal_version: number;
+  lcal_sha256: string;
+  last_counter: number;
+  firmware_version: string | null;
+  nickname: string | null;
+  owner_user_id: string | null;
+  claimed_at: string | null;
+  lifecycle_status: string;
+  qc_passed: boolean;
+  created_at: string;
+}
+
+export interface BodySiteSummary {
+  id: string;
+  label: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface CloudCaptureSummary {
+  id: string;
+  user_id: string;
+  device_id: string;
+  body_site_id: string | null;
+  capture_counter: number;
+  captured_at_utc: string;
+  archive_storage_key: string;
+  archive_size_bytes: number;
+  archive_sha256: string;
+  signature_verified: boolean;
+  telemetry_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface CaptureUploadResponse {
+  capture: CloudCaptureSummary;
+  job_id: number;
+  analysis_result_id: string;
+}
+
+export interface AnalysisResultSummary {
+  id: string;
+  capture_id: string;
+  pipeline_kind: string;
+  pipeline_version: string;
+  status: string;
+  metrics_json: Record<string, unknown>;
+  artifacts_json: Record<string, unknown>;
+  ai_feedback_md: string | null;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface CaptureResultsResponse {
+  capture: CloudCaptureSummary;
+  results: AnalysisResultSummary[];
 }
 
 export interface Telemetry {

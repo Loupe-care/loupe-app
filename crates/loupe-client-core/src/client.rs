@@ -36,20 +36,68 @@ pub struct ServerCapabilities {
     pub storage_mode: String,
     pub ai_feedback_enabled: bool,
     pub registration_open: bool,
+    #[serde(default)]
+    pub ops_enabled: bool,
 }
 
-/// Response from `POST /api/v1/auth/login` or `POST /api/v1/auth/register`.
+/// Authenticated user profile returned by `GET /api/v1/auth/me` and auth responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub id: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub role: String,
+    pub subscription_tier: String,
+    pub subscription_status: String,
+    pub created_at: String,
+}
+
+/// Response from `POST /api/v1/auth/login`, `POST /api/v1/auth/register`, or `POST /api/v1/auth/refresh`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub token_type: String,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub user: Option<UserSummary>,
 }
 
 #[derive(Debug, Serialize)]
-struct AuthRequest<'a> {
+struct RegisterRequest<'a> {
     email: &'a str,
     password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct LoginRequest<'a> {
+    email: &'a str,
+    password: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct RefreshRequest<'a> {
+    refresh_token: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct ChallengeRequest<'a> {
+    purpose: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct UnlinkRequest<'a> {
+    password: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateBodySiteRequest<'a> {
+    label: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<&'a str>,
 }
 
 /// Response from `POST /api/v1/devices/challenge`.
@@ -57,6 +105,8 @@ struct AuthRequest<'a> {
 pub struct DeviceChallenge {
     pub challenge_id: String,
     pub nonce_b64: String,
+    #[serde(default)]
+    pub purpose: String,
     pub expires_at: String,
 }
 
@@ -67,30 +117,90 @@ pub struct DeviceClaimRequest {
     pub device_cert: DeviceCert,
     pub counter: u64,
     pub sig_b64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
 }
 
-/// Device record returned by `GET /api/v1/devices` and `POST /api/v1/devices/claim`.
+/// Device record returned by `GET /api/v1/devices` and `POST /api/v1/devices/claim`
+/// (matches `loupe_api.schemas.DeviceResponse`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub id: String,
-    pub serial: String,
+    pub serial_number: String,
     pub hw_rev: String,
-    pub nickname: Option<String>,
+    pub lcal_version: u32,
     pub lcal_sha256: String,
-    pub last_seen_counter: u64,
+    pub last_counter: u64,
+    pub firmware_version: Option<String>,
+    pub nickname: Option<String>,
+    pub owner_user_id: Option<String>,
     pub claimed_at: Option<String>,
+    pub lifecycle_status: String,
+    pub qc_passed: bool,
+    pub created_at: String,
 }
 
-/// Capture metadata returned by `GET /api/v1/captures` and `POST /api/v1/captures`.
+/// Body site record returned by `GET /api/v1/body-sites` and `POST /api/v1/body-sites`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodySiteSummary {
+    pub id: String,
+    pub label: String,
+    pub notes: Option<String>,
+    pub created_at: String,
+}
+
+/// Capture record returned by `GET /api/v1/captures` and nested in upload/results responses
+/// (matches `loupe_api.schemas.CaptureResponse`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSummary {
     pub id: String,
-    pub device_serial: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub body_site_id: Option<String>,
     pub capture_counter: u64,
     pub captured_at_utc: String,
-    pub verified: bool,
+    pub archive_storage_key: String,
+    pub archive_size_bytes: u64,
+    pub archive_sha256: String,
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub telemetry_json: serde_json::Value,
+    pub created_at: String,
+}
+
+/// Response from `POST /api/v1/captures`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureUploadResponse {
+    pub capture: CaptureSummary,
+    pub job_id: i64,
+    pub analysis_result_id: String,
+}
+
+/// Reconstruction/analysis result record (`loupe_api.schemas.AnalysisResultResponse`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisResultSummary {
+    pub id: String,
+    pub capture_id: String,
+    pub pipeline_kind: String,
+    pub pipeline_version: String,
     pub status: String,
+    #[serde(default)]
+    pub metrics_json: serde_json::Value,
+    #[serde(default)]
+    pub artifacts_json: serde_json::Value,
+    pub ai_feedback_md: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
+
+/// Response from `GET /api/v1/captures/{capture_id}/results`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureResultsResponse {
+    pub capture: CaptureSummary,
+    pub results: Vec<AnalysisResultSummary>,
 }
 
 /// HTTP client for Loupe Cloud or any self-hosted `loupe-server` instance.
@@ -154,12 +264,21 @@ impl LoupeServerClient {
     }
 
     /// Register a new user account (`POST /api/v1/auth/register`).
-    pub async fn register(&mut self, email: &str, password: &str) -> Result<AuthTokens, LoupeError> {
+    pub async fn register(
+        &mut self,
+        email: &str,
+        password: &str,
+        display_name: Option<&str>,
+    ) -> Result<AuthTokens, LoupeError> {
         let url = self.endpoint("/api/v1/auth/register")?;
         let resp = self
             .http
             .post(url)
-            .json(&AuthRequest { email, password })
+            .json(&RegisterRequest {
+                email,
+                password,
+                display_name,
+            })
             .send()
             .await?;
         let tokens: AuthTokens = parse_json_response(resp).await?;
@@ -173,7 +292,7 @@ impl LoupeServerClient {
         let resp = self
             .http
             .post(url)
-            .json(&AuthRequest { email, password })
+            .json(&LoginRequest { email, password })
             .send()
             .await?;
         let tokens: AuthTokens = parse_json_response(resp).await?;
@@ -181,10 +300,35 @@ impl LoupeServerClient {
         Ok(tokens)
     }
 
+    /// Refresh access and refresh tokens (`POST /api/v1/auth/refresh`).
+    pub async fn refresh_tokens(&mut self, refresh_token: &str) -> Result<AuthTokens, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/refresh")?;
+        let resp = self
+            .http
+            .post(url)
+            .json(&RefreshRequest { refresh_token })
+            .send()
+            .await?;
+        let tokens: AuthTokens = parse_json_response(resp).await?;
+        self.auth_token = Some(tokens.access_token.clone());
+        Ok(tokens)
+    }
+
+    /// Fetch the authenticated user profile (`GET /api/v1/auth/me`).
+    pub async fn get_me(&self) -> Result<UserSummary, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/me")?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
     /// Request a fresh 32-byte device claiming challenge (`POST /api/v1/devices/challenge`).
     pub async fn request_device_challenge(&self) -> Result<DeviceChallenge, LoupeError> {
         let url = self.endpoint("/api/v1/devices/challenge")?;
-        let resp = self.apply_auth(self.http.post(url)).send().await?;
+        let resp = self
+            .apply_auth(self.http.post(url))
+            .json(&ChallengeRequest { purpose: "claim" })
+            .send()
+            .await?;
         parse_json_response(resp).await
     }
 
@@ -206,11 +350,40 @@ impl LoupeServerClient {
     }
 
     /// Unlink a Loupe from the authenticated user (`POST /api/v1/devices/{id}/unlink`).
-    pub async fn unlink_device(&self, device_id: &str) -> Result<(), LoupeError> {
+    pub async fn unlink_device(
+        &self,
+        device_id: &str,
+        password: &str,
+    ) -> Result<DeviceSummary, LoupeError> {
         let url = self.endpoint(&format!("/api/v1/devices/{device_id}/unlink"))?;
-        let resp = self.apply_auth(self.http.post(url)).send().await?;
-        ensure_success(resp).await?;
-        Ok(())
+        let resp = self
+            .apply_auth(self.http.post(url))
+            .json(&UnlinkRequest { password })
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// List user body sites (`GET /api/v1/body-sites`).
+    pub async fn list_body_sites(&self) -> Result<Vec<BodySiteSummary>, LoupeError> {
+        let url = self.endpoint("/api/v1/body-sites")?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Create a new body site (`POST /api/v1/body-sites`).
+    pub async fn create_body_site(
+        &self,
+        label: &str,
+        notes: Option<&str>,
+    ) -> Result<BodySiteSummary, LoupeError> {
+        let url = self.endpoint("/api/v1/body-sites")?;
+        let resp = self
+            .apply_auth(self.http.post(url))
+            .json(&CreateBodySiteRequest { label, notes })
+            .send()
+            .await?;
+        parse_json_response(resp).await
     }
 
     /// Upload a signed `.loupe` capture archive (`POST /api/v1/captures`).
@@ -218,12 +391,16 @@ impl LoupeServerClient {
         &self,
         filename: &str,
         archive_bytes: Vec<u8>,
-    ) -> Result<CaptureSummary, LoupeError> {
+        body_site_id: Option<&str>,
+    ) -> Result<CaptureUploadResponse, LoupeError> {
         let url = self.endpoint("/api/v1/captures")?;
         let part = multipart::Part::bytes(archive_bytes)
             .file_name(filename.to_string())
             .mime_str("application/x-tar")?;
-        let form = multipart::Form::new().part("file", part);
+        let mut form = multipart::Form::new().part("file", part);
+        if let Some(site_id) = body_site_id.filter(|s| !s.trim().is_empty()) {
+            form = form.text("body_site_id", site_id.trim().to_string());
+        }
         let resp = self
             .apply_auth(self.http.post(url))
             .multipart(form)
@@ -235,6 +412,16 @@ impl LoupeServerClient {
     /// List captures belonging to the authenticated user (`GET /api/v1/captures`).
     pub async fn list_captures(&self) -> Result<Vec<CaptureSummary>, LoupeError> {
         let url = self.endpoint("/api/v1/captures")?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Retrieve capture metadata and reconstructed analysis results (`GET /api/v1/captures/{id}/results`).
+    pub async fn get_capture_results(
+        &self,
+        capture_id: &str,
+    ) -> Result<CaptureResultsResponse, LoupeError> {
+        let url = self.endpoint(&format!("/api/v1/captures/{capture_id}/results"))?;
         let resp = self.apply_auth(self.http.get(url)).send().await?;
         parse_json_response(resp).await
     }
@@ -302,5 +489,117 @@ mod tests {
     fn rejects_non_http_schemes() {
         let err = normalize_server_url("ftp://loupe.example.com").unwrap_err();
         assert!(matches!(err, LoupeError::InvalidServerUrl(_)));
+    }
+
+    #[test]
+    fn deserializes_loupe_server_auth_response() {
+        let raw = r#"{
+            "user": {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "email": "test@loupe.care",
+                "display_name": "Test User",
+                "role": "user",
+                "subscription_tier": "free",
+                "subscription_status": "none",
+                "created_at": "2026-12-30T00:00:00Z"
+            },
+            "access_token": "acc.jwt.tok",
+            "refresh_token": "ref.jwt.tok",
+            "token_type": "bearer",
+            "expires_in": 3600
+        }"#;
+        let parsed: AuthTokens = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.access_token, "acc.jwt.tok");
+        assert_eq!(parsed.expires_in, Some(3600));
+        assert_eq!(parsed.user.unwrap().email, "test@loupe.care");
+    }
+
+    #[test]
+    fn deserializes_loupe_server_device_and_body_site() {
+        let dev_raw = r#"{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "serial_number": "LOUPE-D2-000001",
+            "hw_rev": "Loupe-Main-RevE",
+            "lcal_version": 1,
+            "lcal_sha256": "abc123",
+            "last_counter": 5,
+            "firmware_version": "0.1.0",
+            "nickname": "Bench Unit",
+            "owner_user_id": "11111111-1111-1111-1111-111111111111",
+            "claimed_at": "2026-12-30T00:01:00Z",
+            "lifecycle_status": "active",
+            "qc_passed": true,
+            "created_at": "2026-12-30T00:00:00Z"
+        }"#;
+        let dev: DeviceSummary = serde_json::from_str(dev_raw).unwrap();
+        assert_eq!(dev.serial_number, "LOUPE-D2-000001");
+        assert_eq!(dev.last_counter, 5);
+
+        let site_raw = r#"{
+            "id": "33333333-3333-3333-3333-333333333333",
+            "label": "Left Forearm",
+            "notes": "Baseline spot",
+            "created_at": "2026-12-30T00:02:00Z"
+        }"#;
+        let site: BodySiteSummary = serde_json::from_str(site_raw).unwrap();
+        assert_eq!(site.label, "Left Forearm");
+    }
+
+    #[test]
+    fn deserializes_loupe_server_capture_upload_and_results() {
+        let upload_raw = r#"{
+            "capture": {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "user_id": "11111111-1111-1111-1111-111111111111",
+                "device_id": "22222222-2222-2222-2222-222222222222",
+                "body_site_id": "33333333-3333-3333-3333-333333333333",
+                "capture_counter": 42,
+                "captured_at_utc": "2026-12-30T00:03:00Z",
+                "archive_storage_key": "captures/u/d/c.loupe",
+                "archive_size_bytes": 123456,
+                "archive_sha256": "deadbeef",
+                "signature_verified": true,
+                "telemetry_json": {"battery_mv": 4000},
+                "created_at": "2026-12-30T00:03:01Z"
+            },
+            "job_id": 7,
+            "analysis_result_id": "55555555-5555-5555-5555-555555555555"
+        }"#;
+        let upload: CaptureUploadResponse = serde_json::from_str(upload_raw).unwrap();
+        assert_eq!(upload.job_id, 7);
+        assert!(upload.capture.signature_verified);
+
+        let results_raw = r#"{
+            "capture": {
+                "id": "44444444-4444-4444-4444-444444444444",
+                "user_id": "11111111-1111-1111-1111-111111111111",
+                "device_id": "22222222-2222-2222-2222-222222222222",
+                "body_site_id": null,
+                "capture_counter": 42,
+                "captured_at_utc": "2026-12-30T00:03:00Z",
+                "archive_storage_key": "captures/u/d/c.loupe",
+                "archive_size_bytes": 123456,
+                "archive_sha256": "deadbeef",
+                "signature_verified": true,
+                "telemetry_json": {},
+                "created_at": "2026-12-30T00:03:01Z"
+            },
+            "results": [{
+                "id": "55555555-5555-5555-5555-555555555555",
+                "capture_id": "44444444-4444-4444-4444-444444444444",
+                "pipeline_kind": "loupe_core_server",
+                "pipeline_version": "0.1.0",
+                "status": "completed",
+                "metrics_json": {"erythema_index": 0.42},
+                "artifacts_json": {"preview": "preview.png"},
+                "ai_feedback_md": "Normal baseline.",
+                "error_message": null,
+                "created_at": "2026-12-30T00:03:01Z",
+                "completed_at": "2026-12-30T00:03:05Z"
+            }]
+        }"#;
+        let results: CaptureResultsResponse = serde_json::from_str(results_raw).unwrap();
+        assert_eq!(results.results[0].status, "completed");
+        assert_eq!(results.results[0].metrics_json["erythema_index"], 0.42);
     }
 }

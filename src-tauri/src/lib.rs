@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use loupe_client_core::{
-    DemosaicConfig, DemosaicContext, DeviceConfig, DeviceEvent, DeviceSession, LoupeArchive,
-    LoupeServerClient, PixelLayout, PreviewFrame, RspHelloAck, ServerCapabilities,
-    VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_WIFI_ADDR,
+    BodySiteSummary, CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig,
+    DemosaicContext, DeviceConfig, DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive,
+    LoupeServerClient, PixelLayout, PreviewFrame, RspHelloAck, ServerCapabilities, UserSummary,
+    VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -440,10 +441,265 @@ async fn demosaic_preview_jpeg(
     Ok(Response::new(pkt))
 }
 
+/// Persisted non-secret cloud session state (never stores passwords).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSessionState {
+    pub server_url: String,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub user: Option<UserSummary>,
+}
+
+impl Default for CloudSessionState {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_SERVER_URL.to_string(),
+            access_token: None,
+            refresh_token: None,
+            user: None,
+        }
+    }
+}
+
+/// Public snapshot returned to the WebView (omits raw bearer tokens from unnecessary exposure).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSessionView {
+    pub server_url: String,
+    pub authenticated: bool,
+    pub user: Option<UserSummary>,
+}
+
+pub struct CloudSessionManager {
+    state: Mutex<CloudSessionState>,
+    session_path: PathBuf,
+}
+
+impl Default for CloudSessionManager {
+    fn default() -> Self {
+        let session_path = default_session_path();
+        let state = fs::read_to_string(&session_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CloudSessionState>(&s).ok())
+            .unwrap_or_default();
+        Self {
+            state: Mutex::new(state),
+            session_path,
+        }
+    }
+}
+
+impl CloudSessionManager {
+    fn persist(&self, snapshot: &CloudSessionState) {
+        if let Some(parent) = self.session_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(snapshot) {
+            let _ = fs::write(&self.session_path, json);
+        }
+    }
+
+    async fn authed_client(&self) -> Result<LoupeServerClient, String> {
+        let guard = self.state.lock().await;
+        let token = guard
+            .access_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "not signed in to a Loupe server".to_string())?;
+        LoupeServerClient::new(&guard.server_url)
+            .map(|c| c.with_auth_token(token))
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn default_session_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".loupe").join("session.json")
+    } else {
+        PathBuf::from("./loupe-session.json")
+    }
+}
+
+fn session_view(st: &CloudSessionState) -> CloudSessionView {
+    CloudSessionView {
+        server_url: st.server_url.clone(),
+        authenticated: st.access_token.as_deref().is_some_and(|t| !t.is_empty()),
+        user: st.user.clone(),
+    }
+}
+
+#[tauri::command]
+async fn get_cloud_session(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<CloudSessionView, String> {
+    let guard = cloud.state.lock().await;
+    Ok(session_view(&guard))
+}
+
+#[tauri::command]
+async fn auth_register(
+    server_url: String,
+    email: String,
+    password: String,
+    display_name: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<CloudSessionView, String> {
+    let mut client = LoupeServerClient::new(&server_url).map_err(|e| e.to_string())?;
+    let tokens = client
+        .register(
+            email.trim(),
+            &password,
+            display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let user = match tokens.user {
+        Some(u) => Some(u),
+        None => client.get_me().await.ok(),
+    };
+    let mut guard = cloud.state.lock().await;
+    guard.server_url = server_url.trim().trim_end_matches('/').to_string();
+    guard.access_token = Some(tokens.access_token);
+    guard.refresh_token = tokens.refresh_token;
+    guard.user = user;
+    cloud.persist(&guard);
+    Ok(session_view(&guard))
+}
+
+#[tauri::command]
+async fn auth_login(
+    server_url: String,
+    email: String,
+    password: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<CloudSessionView, String> {
+    let mut client = LoupeServerClient::new(&server_url).map_err(|e| e.to_string())?;
+    let tokens = client
+        .login(email.trim(), &password)
+        .await
+        .map_err(|e| e.to_string())?;
+    let user = match tokens.user {
+        Some(u) => Some(u),
+        None => client.get_me().await.ok(),
+    };
+    let mut guard = cloud.state.lock().await;
+    guard.server_url = server_url.trim().trim_end_matches('/').to_string();
+    guard.access_token = Some(tokens.access_token);
+    guard.refresh_token = tokens.refresh_token;
+    guard.user = user;
+    cloud.persist(&guard);
+    Ok(session_view(&guard))
+}
+
+#[tauri::command]
+async fn auth_logout(cloud: State<'_, CloudSessionManager>) -> Result<CloudSessionView, String> {
+    let mut guard = cloud.state.lock().await;
+    guard.access_token = None;
+    guard.refresh_token = None;
+    guard.user = None;
+    cloud.persist(&guard);
+    Ok(session_view(&guard))
+}
+
+#[tauri::command]
+async fn auth_me(cloud: State<'_, CloudSessionManager>) -> Result<UserSummary, String> {
+    let client = cloud.authed_client().await?;
+    let user = client.get_me().await.map_err(|e| e.to_string())?;
+    let mut guard = cloud.state.lock().await;
+    guard.user = Some(user.clone());
+    cloud.persist(&guard);
+    Ok(user)
+}
+
+#[tauri::command]
+async fn list_cloud_devices(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<Vec<DeviceSummary>, String> {
+    let client = cloud.authed_client().await?;
+    client.list_devices().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn unlink_cloud_device(
+    device_id: String,
+    password: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<DeviceSummary, String> {
+    let client = cloud.authed_client().await?;
+    client
+        .unlink_device(device_id.trim(), &password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_body_sites(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<Vec<BodySiteSummary>, String> {
+    let client = cloud.authed_client().await?;
+    client.list_body_sites().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_body_site(
+    label: String,
+    notes: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<BodySiteSummary, String> {
+    let client = cloud.authed_client().await?;
+    client
+        .create_body_site(
+            label.trim(),
+            notes.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn upload_capture_file(
+    path: String,
+    body_site_id: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<CaptureUploadResponse, String> {
+    let client = cloud.authed_client().await?;
+    let p = PathBuf::from(path.trim());
+    let filename = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture.loupe")
+        .to_string();
+    let bytes = fs::read(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+    client
+        .upload_capture(&filename, bytes, body_site_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_cloud_captures(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<Vec<CaptureSummary>, String> {
+    let client = cloud.authed_client().await?;
+    client.list_captures().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_capture_results(
+    capture_id: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<CaptureResultsResponse, String> {
+    let client = cloud.authed_client().await?;
+    client
+        .get_capture_results(capture_id.trim())
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(DeviceManager::default())
+        .manage(CloudSessionManager::default())
         .invoke_handler(tauri::generate_handler![
             connect_device,
             disconnect_device,
@@ -452,7 +708,19 @@ pub fn run() {
             demosaic_preview_jpeg,
             discover_server,
             verify_loupe_archive,
-            list_local_captures
+            list_local_captures,
+            get_cloud_session,
+            auth_register,
+            auth_login,
+            auth_logout,
+            auth_me,
+            list_cloud_devices,
+            unlink_cloud_device,
+            list_body_sites,
+            create_body_site,
+            upload_capture_file,
+            list_cloud_captures,
+            get_capture_results
         ])
         .run(tauri::generate_context!())
         .expect("error while running Loupe Tauri application");
