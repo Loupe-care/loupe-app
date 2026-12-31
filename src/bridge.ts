@@ -7,6 +7,7 @@ import {
   type BodySiteSummary,
   type BurstCaptureSummary,
   type BurstReceivedEvent,
+  type CaptureFrameGallerySummary,
   type CaptureResultsResponse,
   type CaptureUploadResponse,
   type CloudCaptureSummary,
@@ -543,12 +544,15 @@ export async function getResultArtifactUrl(
   artifactName: string
 ): Promise<string> {
   if (isTauriRuntime()) {
-    const buf = await invoke<ArrayBuffer>("get_result_artifact", {
-      captureId,
-      resultId,
-      artifactName,
-    });
-    return URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+    const buf = await invoke<ArrayBuffer | Uint8Array | number[]>(
+      "get_result_artifact",
+      {
+        captureId,
+        resultId,
+        artifactName,
+      }
+    );
+    return bytesToDataUrl(buf, "image/png");
   }
 
   const sess = readBrowserSession();
@@ -630,6 +634,33 @@ export async function analyzeLocalCapture(
   return invoke<LocalAnalysisSummary>("analyze_local_capture", { path });
 }
 
+export async function inspectLocalCaptureFrames(
+  path: string
+): Promise<CaptureFrameGallerySummary> {
+  if (!isTauriRuntime()) {
+    throw new Error("Burst frame preview requires the Tauri runtime.");
+  }
+  return invoke<CaptureFrameGallerySummary>("inspect_local_capture_frames", { path });
+}
+
+function bytesToDataUrl(
+  raw: ArrayBuffer | Uint8Array | number[],
+  mime: string
+): string {
+  const bytes =
+    raw instanceof ArrayBuffer
+      ? new Uint8Array(raw)
+      : raw instanceof Uint8Array
+        ? raw
+        : new Uint8Array(raw);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${mime};base64,${btoa(bin)}`;
+}
+
 export async function getLocalAnalysisMapUrl(
   analysisId: string,
   mapName: string
@@ -637,11 +668,14 @@ export async function getLocalAnalysisMapUrl(
   if (!isTauriRuntime()) {
     throw new Error("Offline analysis maps require the Tauri runtime.");
   }
-  const buf = await invoke<ArrayBuffer>("get_local_analysis_map", {
-    analysisId,
-    mapName,
-  });
-  return URL.createObjectURL(new Blob([buf], { type: "image/png" }));
+  const buf = await invoke<ArrayBuffer | Uint8Array | number[]>(
+    "get_local_analysis_map",
+    {
+      analysisId,
+      mapName,
+    }
+  );
+  return bytesToDataUrl(buf, "image/png");
 }
 
 export async function compareLocalCaptures(

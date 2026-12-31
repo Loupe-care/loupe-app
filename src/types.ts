@@ -332,6 +332,22 @@ export interface LocalAnalysisSummary {
   elapsed_ms: number;
 }
 
+export interface CaptureFramePreviewInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+}
+
+export interface CaptureFrameGallerySummary {
+  gallery_id: string;
+  source_path: string;
+  width: number;
+  height: number;
+  frames: CaptureFramePreviewInfo[];
+  elapsed_ms: number;
+}
+
 export interface MetricDelta {
   key: string;
   baseline: number;

@@ -851,6 +851,131 @@ pub fn analyze_burst_file(
     analyze_named_frames(&named, lcal, Some(hdr.tof_mm), None, t0)
 }
 
+/// Single rendered PNG preview frame from a `.loupe` or `LPB1` burst capture.
+#[derive(Debug, Clone)]
+pub struct FramePreviewEntry {
+    pub index: usize,
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    pub png_bytes: Vec<u8>,
+}
+
+/// Rendered gallery of all spectral frames in a local capture.
+#[derive(Debug, Clone)]
+pub struct CaptureFrameGallery {
+    pub width: usize,
+    pub height: usize,
+    pub frames: Vec<FramePreviewEntry>,
+    pub elapsed_ms: f64,
+}
+
+fn render_linear_frame_to_png(frame: &LinearFrame, is_nir: bool) -> Result<Vec<u8>, LoupeError> {
+    let n = frame.w * frame.h;
+    let mut vals = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        if is_nir {
+            let v = frame.ir[i].max(0.0);
+            vals.push(v);
+            vals.push(v);
+            vals.push(v);
+        } else {
+            let ir_sub = frame.ir[i] * 0.375;
+            vals.push((frame.r[i] - ir_sub).max(0.0));
+            vals.push((frame.g[i] - ir_sub).max(0.0));
+            vals.push((frame.b[i] - ir_sub).max(0.0));
+        }
+    }
+    // Robust 99th-percentile auto-exposure so both dim ambient and bright LED captures preview cleanly
+    let mut sample: Vec<f32> = vals.iter().step_by(7).copied().collect();
+    sample.sort_by(|a, b| a.total_cmp(b));
+    let p99 = sample
+        .get((sample.len() * 99) / 100)
+        .copied()
+        .unwrap_or(1023.0)
+        .max(16.0);
+    let inv = 1.0 / p99;
+
+    let mut rgba = vec![255u8; n * 4];
+    for i in 0..n {
+        let r = (vals[i * 3] * inv).clamp(0.0, 1.0).sqrt();
+        let g = (vals[i * 3 + 1] * inv).clamp(0.0, 1.0).sqrt();
+        let b = (vals[i * 3 + 2] * inv).clamp(0.0, 1.0).sqrt();
+        rgba[i * 4] = (r * 255.0 + 0.5) as u8;
+        rgba[i * 4 + 1] = (g * 255.0 + 0.5) as u8;
+        rgba[i * 4 + 2] = (b * 255.0 + 0.5) as u8;
+    }
+    encode_rgba_png(&rgba, frame.w, frame.h)
+}
+
+/// Unpack and render PNG previews for every frame in a `.loupe` archive or `LPB1` burst `.bin`.
+pub fn render_capture_frame_previews(
+    path: impl AsRef<Path>,
+) -> Result<CaptureFrameGallery, LoupeError> {
+    let t0 = Instant::now();
+    let p = path.as_ref();
+    let mut ordered: Vec<(String, LinearFrame)> = Vec::new();
+
+    if p.extension().and_then(|s| s.to_str()) == Some("loupe") {
+        let archive = LoupeArchive::from_file(p)?;
+        let lcal = archive.lcal_bin.as_deref().and_then(|b| parse_lcal(b).ok());
+        let w = lcal.as_ref().map(|c| c.intrinsics.width as usize).unwrap_or(1124);
+        let h = lcal.as_ref().map(|c| c.intrinsics.height as usize).unwrap_or(1364);
+        for (k, v) in &archive.frames {
+            ordered.push((k.clone(), LinearFrame::from_raw10(v, w, h)?));
+        }
+    } else {
+        let bytes = fs::read(p)?;
+        if bytes.len() < BURST_HEADER_LEN {
+            return Err(LoupeError::Protocol("burst file too short".into()));
+        }
+        let hdr = BurstHeader::decode(&bytes[..BURST_HEADER_LEN])?;
+        let w = hdr.width as usize;
+        let h = hdr.height as usize;
+        let nf = hdr.num_frames as usize;
+        let frame_bytes = (w * h * 5) / 4;
+        let payload = &bytes[BURST_HEADER_LEN..];
+        for i in 0..nf {
+            let start = i * frame_bytes;
+            if start + frame_bytes > payload.len() {
+                break;
+            }
+            let name = if i < FIRMWARE_RECIPE_NAMES.len() {
+                FIRMWARE_RECIPE_NAMES[i].to_string()
+            } else {
+                format!("frame_{i:02}")
+            };
+            ordered.push((name, LinearFrame::from_raw10(&payload[start..start + frame_bytes], w, h)?));
+        }
+    }
+
+    if ordered.is_empty() {
+        return Err(LoupeError::Protocol("capture contains no frames".into()));
+    }
+
+    let mut frames = Vec::with_capacity(ordered.len());
+    for (index, (name, lf)) in ordered.into_iter().enumerate() {
+        let is_nir = name.to_ascii_uppercase().contains("NIR") || name.contains("850");
+        let png_bytes = render_linear_frame_to_png(&lf, is_nir)?;
+        frames.push(FramePreviewEntry {
+            index,
+            name,
+            width: lf.w,
+            height: lf.h,
+            png_bytes,
+        });
+    }
+
+    let width = frames[0].width;
+    let height = frames[0].height;
+    Ok(CaptureFrameGallery {
+        width,
+        height,
+        frames,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 /// Run offline 12-frame analysis directly on a signed `.loupe` capture archive.
 pub fn analyze_loupe_archive(path: impl AsRef<Path>) -> Result<SkinAnalysisReport, LoupeError> {
     let t0 = Instant::now();

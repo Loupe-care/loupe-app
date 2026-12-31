@@ -18,6 +18,7 @@ import {
   getGuidanceGhostPreview,
   getLocalAnalysisMapUrl,
   getResultArtifactUrl,
+  inspectLocalCaptureFrames,
   isTauriRuntime,
   listBodySites,
   listCloudCaptures,
@@ -69,6 +70,7 @@ import {
   type BodySiteSummary,
   type BurstCaptureSummary,
   type BurstReceivedEvent,
+  type CaptureFrameGallerySummary,
   type CaptureResultsResponse,
   type CloudCaptureSummary,
   type CloudDeviceSummary,
@@ -225,6 +227,12 @@ interface AppState {
   uploadingPath: string | null;
   captures: LocalCaptureEntry[];
   capturesDir: string;
+  selectedCapturePath: string | null;
+  frameGallery: CaptureFrameGallerySummary | null;
+  frameGalleryUrls: Record<string, string>;
+  frameGalleryActive: string;
+  frameGalleryBusy: boolean;
+  frameGalleryError: string | null;
   localAnalysis: LocalAnalysisSummary | null;
   localAnalysisMaps: Record<string, string>;
   localAnalysisActiveMap: string;
@@ -296,8 +304,14 @@ const state: AppState = {
   artifactUrls: {},
   resultsLoading: false,
   uploadingPath: null,
-  captures: [...SAMPLE_LOCAL_CAPTURES],
-  capturesDir: "~/Loupe/captures",
+  captures: isTauriRuntime() ? [] : [...SAMPLE_LOCAL_CAPTURES],
+  capturesDir: "",
+  selectedCapturePath: null,
+  frameGallery: null,
+  frameGalleryUrls: {},
+  frameGalleryActive: "",
+  frameGalleryBusy: false,
+  frameGalleryError: null,
   localAnalysis: null,
   localAnalysisMaps: {},
   localAnalysisActiveMap: "xpol_rgb",
@@ -561,12 +575,17 @@ function updateBurstDom(): void {
         ${
           isTauriRuntime()
             ? `<div class="row" style="margin-top:8px;">
+                <button id="btn-preview-last-burst" class="btn secondary compact" type="button">Preview Frames</button>
                 <button id="btn-analyze-last-burst" class="btn secondary compact" type="button">Analyze Burst Locally</button>
                 <button id="btn-package-last-burst" class="btn compact" type="button">Package as .loupe</button>
               </div>`
             : ""
         }
       </div>`;
+    document.querySelector("#btn-preview-last-burst")?.addEventListener("click", () => {
+      state.tab = "captures";
+      void handlePreviewLocalCapture(b.saved_path);
+    });
     document.querySelector("#btn-analyze-last-burst")?.addEventListener("click", () => {
       state.tab = "captures";
       void handleAnalyzeLocalPath(b.saved_path);
@@ -828,6 +847,7 @@ async function handleCaptureBurst(): Promise<void> {
       state.capturesDir
     );
     state.scan.lastBurst = summary;
+    await handleRefreshCaptures();
   } catch (err) {
     state.scan.error =
       err instanceof Error ? err.message : "Burst capture failed.";
@@ -1078,6 +1098,54 @@ function revokeCompareUrls(): void {
       // ignore
     }
     state.compareFollowupUrl = null;
+  }
+}
+
+function revokeFrameGalleryUrls(): void {
+  for (const url of Object.values(state.frameGalleryUrls)) {
+    if (!url.startsWith("blob:")) continue;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+  state.frameGalleryUrls = {};
+}
+
+async function handlePreviewLocalCapture(path: string): Promise<void> {
+  revokeFrameGalleryUrls();
+  state.selectedCapturePath = path;
+  state.frameGallery = null;
+  state.frameGalleryActive = "";
+  state.frameGalleryBusy = true;
+  state.frameGalleryError = null;
+  render();
+  try {
+    const gallery = await inspectLocalCaptureFrames(path);
+    state.frameGallery = gallery;
+    const preferred =
+      gallery.frames.find((f) => f.name === "05_CROSS_POL") ??
+      gallery.frames.find((f) => f.name === "01_WHITE_N") ??
+      gallery.frames[0];
+    state.frameGalleryActive = preferred ? preferred.name : "";
+    const urls: Record<string, string> = {};
+    await Promise.all(
+      gallery.frames.map((f) =>
+        getLocalAnalysisMapUrl(gallery.gallery_id, f.name)
+          .then((u) => {
+            urls[f.name] = u;
+          })
+          .catch(() => {})
+      )
+    );
+    state.frameGalleryUrls = urls;
+  } catch (err) {
+    state.frameGalleryError =
+      err instanceof Error ? err.message : "Failed to load burst frame previews.";
+  } finally {
+    state.frameGalleryBusy = false;
+    render();
   }
 }
 
@@ -2579,24 +2647,97 @@ function renderCapturesView(): string {
         : ""
     }
 
+    <section class="card burst-preview-card">
+      <div class="item-header" style="margin-bottom: 10px;">
+        <div>
+          <h3>Burst Frame Preview</h3>
+          <div class="muted">Click any burst capture below to inspect all individual spectral frames.</div>
+        </div>
+        ${
+          state.frameGallery
+            ? `<div class="row">
+                <span class="tag ok">${state.frameGallery.frames.length}f · ${state.frameGallery.width}×${state.frameGallery.height} · ${state.frameGallery.elapsed_ms.toFixed(0)} ms</span>
+                <button class="btn secondary compact" type="button" data-analyze-local="${escapeHtml(state.frameGallery.source_path)}" ${state.localAnalysisBusy ? "disabled" : ""}>Analyze Locally</button>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${state.frameGalleryError ? `<div class="alert err">${escapeHtml(state.frameGalleryError)}</div>` : ""}
+      ${
+        state.frameGalleryBusy
+          ? `<p class="muted">Unpacking RAW10 burst frames &amp; rendering previews…</p>`
+          : !state.frameGallery
+            ? `<p class="muted">${isTauriRuntime() ? "Select a capture in the Local Archive Ledger below to preview its images." : "Frame previews require the Tauri desktop/mobile runtime."}</p>`
+            : (() => {
+                const gal = state.frameGallery;
+                const activeFrame =
+                  gal.frames.find((f) => f.name === state.frameGalleryActive) ?? gal.frames[0];
+                const activeUrl = activeFrame ? state.frameGalleryUrls[activeFrame.name] : undefined;
+                return `
+                  <div class="burst-preview-stage">
+                    ${
+                      activeUrl
+                        ? `<img class="burst-preview-main" src="${activeUrl}" alt="${escapeHtml(activeFrame?.name ?? "Burst frame")}" />`
+                        : `<div class="muted">Preview image unavailable.</div>`
+                    }
+                    ${
+                      activeFrame
+                        ? `<div class="burst-preview-caption mono">#${String(activeFrame.index).padStart(2, "0")} · ${escapeHtml(activeFrame.name)} · ${activeFrame.width}×${activeFrame.height}</div>`
+                        : ""
+                    }
+                  </div>
+                  <div class="burst-thumb-strip">
+                    ${gal.frames
+                      .map((f) => {
+                        const u = state.frameGalleryUrls[f.name];
+                        const isActive = f.name === state.frameGalleryActive;
+                        return `
+                          <button class="burst-thumb ${isActive ? "active" : ""}" type="button" data-gallery-frame="${escapeHtml(f.name)}">
+                            ${u ? `<img src="${u}" alt="${escapeHtml(f.name)}" />` : `<div class="burst-thumb-ph"></div>`}
+                            <span class="mono">${escapeHtml(f.name.replace(/^\d+_/, ""))}</span>
+                          </button>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                `;
+              })()
+      }
+    </section>
+
     <section class="card">
       <h3>Local Archive Ledger</h3>
       <div class="ledger">
         ${state.captures
           .map((c) => {
-            const status = c.verified
-              ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
-              : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
+            const isRawBurst = c.filename.toLowerCase().endsWith(".bin");
+            const isSelected = state.selectedCapturePath === c.path;
+            const status = isRawBurst
+              ? `<span class="tag">Raw LPB1 Burst</span>`
+              : c.verified
+                ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
+                : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
             const isUploading = state.uploadingPath === c.path;
             return `
-              <div class="ledger-row">
+              <div class="ledger-row selectable ${isSelected ? "selected" : ""}" data-preview-capture="${escapeHtml(c.path)}">
                 <div class="item-header">
                   <div>
                     <strong class="mono">${escapeHtml(c.filename)}</strong>
-                    <div class="muted">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)}</div>
+                    <div class="muted">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)} · ${c.frame_count ?? 12}f</div>
                   </div>
                   <div class="row">
                     ${status}
+                    ${
+                      isTauriRuntime()
+                        ? `<button class="btn secondary compact" type="button" data-preview-capture-btn="${escapeHtml(c.path)}" ${state.frameGalleryBusy ? "disabled" : ""}>Preview Frames</button>`
+                        : ""
+                    }
+                    ${
+                      isTauriRuntime() && isRawBurst
+                        ? `<button class="btn secondary compact" type="button" data-package-burst="${escapeHtml(c.path)}">Package .loupe</button>`
+                        : ""
+                    }
                     ${
                       isTauriRuntime()
                         ? `<button class="btn secondary compact" type="button" data-analyze-local="${escapeHtml(c.path)}" ${state.localAnalysisBusy ? "disabled" : ""}>Analyze Locally</button>`
@@ -2647,7 +2788,7 @@ function renderCapturesView(): string {
       </div>
     </section>
 
-    <section class="card">
+    <section class="card burst-preview-card">
       <div class="item-header" style="margin-bottom: 10px;">
         <div>
           <h3>Offline Cosmetic Skin Analysis</h3>
@@ -3076,6 +3217,9 @@ function bindEvents(): void {
       state.tab = next;
       state.statusBanner = null;
       render();
+      if (next === "captures" && isTauriRuntime()) {
+        void handleRefreshCaptures();
+      }
     });
   });
 
@@ -3399,6 +3543,50 @@ function bindEvents(): void {
     }
   });
 
+  document.querySelectorAll<HTMLElement>("[data-preview-capture]").forEach((row) => {
+    row.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement).closest("button")) return;
+      const path = row.dataset.previewCapture;
+      if (path && isTauriRuntime()) void handlePreviewLocalCapture(path);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-preview-capture-btn]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const path = btn.dataset.previewCaptureBtn;
+      if (path) void handlePreviewLocalCapture(path);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-package-burst]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const path = btn.dataset.packageBurst;
+      if (!path) return;
+      void (async () => {
+        try {
+          const pkg = await packageBurstToLoupe(path, state.capturesDir);
+          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}) — verified offline!`;
+          await handleRefreshCaptures();
+        } catch (err) {
+          state.frameGalleryError = err instanceof Error ? err.message : "Packaging failed.";
+          render();
+        }
+      })();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-gallery-frame]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const name = btn.dataset.galleryFrame;
+      if (name) {
+        state.frameGalleryActive = name;
+        render();
+      }
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-upload-capture]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const path = btn.dataset.uploadCapture;
@@ -3472,7 +3660,7 @@ function bindEvents(): void {
 
   const dirInput = document.querySelector<HTMLInputElement>("#settings-captures-dir");
   dirInput?.addEventListener("change", () => {
-    state.capturesDir = dirInput.value.trim() || "~/Loupe/captures";
+    state.capturesDir = dirInput.value.trim();
   });
 }
 

@@ -16,6 +16,7 @@ pub use protocol::{
     PacketHeader, PacketType, RspAuthSign, RspBurstAck, RspHelloAck, BURST_HEADER_LEN,
     CFG_MASK_EXPOSURE_US, CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE,
     CFG_MASK_PREVIEW_ENABLED, CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES,
+    EVT_REASON_BURST_ABORTED, EVT_REASON_SKIN_SEAL_FAIL, EVT_REASON_THERMAL_FAULT,
     EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA,
     PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
 };
@@ -200,8 +201,9 @@ impl DeviceSession {
             })
             .await
             .map_err(|_| "device session closed".to_string())?;
-        reply_rx
+        tokio::time::timeout(Duration::from_secs(20), reply_rx)
             .await
+            .map_err(|_| "burst capture timed out waiting for device".to_string())?
             .map_err(|_| "device session dropped reply".to_string())?
     }
 
@@ -394,6 +396,20 @@ async fn run_session_loop(
                     PacketType::EvtStatus => {
                         if let Ok(evt) = EvtStatus::decode(&payload) {
                             let is_switch = evt.reason == EVT_REASON_TRANSPORT_SWITCH;
+                            if let Some(reply) = match evt.reason {
+                                EVT_REASON_SKIN_SEAL_FAIL => pending_burst.take().map(|tx| {
+                                    (tx, "Burst blocked: skin seal not detected (uncheck ToF gate on DK).".to_string())
+                                }),
+                                EVT_REASON_BURST_ABORTED => pending_burst.take().map(|tx| {
+                                    (tx, "Burst aborted by device.".to_string())
+                                }),
+                                EVT_REASON_THERMAL_FAULT => pending_burst.take().map(|tx| {
+                                    (tx, "Burst blocked: thermal fault active.".to_string())
+                                }),
+                                _ => None,
+                            } {
+                                let _ = reply.0.send(Err(reply.1));
+                            }
                             let _ = event_tx.send(DeviceEvent::Status(evt)).await;
                             if is_switch {
                                 break;
