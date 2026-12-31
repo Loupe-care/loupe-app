@@ -292,6 +292,14 @@ export interface GuidanceConfigState {
   references: GuidanceScanCandidate[];
 }
 
+export interface LandmarkPoint {
+  ref_x: number;
+  ref_y: number;
+  live_x: number;
+  live_y: number;
+  matched: boolean;
+}
+
 export interface AlignmentEstimate {
   matched_scan_id: string;
   matched_label: string;
@@ -308,6 +316,7 @@ export interface AlignmentEstimate {
   sharpness: number;
   method: string;
   elapsed_ms: number;
+  landmarks?: LandmarkPoint[];
 }
 
 export interface CosmeticScores {

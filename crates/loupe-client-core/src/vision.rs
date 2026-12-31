@@ -76,6 +76,16 @@ pub struct ReferenceFingerprint {
     pub fft_128: ReferenceFft,
 }
 
+/// Single matched or projected skin landmark pair (normalized `0.0..1.0` coordinates).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LandmarkPoint {
+    pub ref_x: f32,
+    pub ref_y: f32,
+    pub live_x: f32,
+    pub live_y: f32,
+    pub matched: bool,
+}
+
 /// Alignment guidance result emitted at ~10 Hz while guidance is enabled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlignmentEstimate {
@@ -95,6 +105,8 @@ pub struct AlignmentEstimate {
     pub sharpness: f32,
     pub method: String,
     pub elapsed_ms: f32,
+    #[serde(default)]
+    pub landmarks: Vec<LandmarkPoint>,
 }
 
 impl AlignmentEstimate {
@@ -115,6 +127,7 @@ impl AlignmentEstimate {
             sharpness,
             method: "none".to_string(),
             elapsed_ms,
+            landmarks: Vec::new(),
         }
     }
 }
@@ -1362,7 +1375,7 @@ impl GuidanceTracker {
                 let (ncc, overlap) =
                     evaluate_pose_ncc(&r.structure, &r.mask, &structure, &mask, GUIDE_W, GUIDE_H, dx, dy, dt);
                 if ncc >= 0.28 {
-                    let est = self.finalize_estimate(ri, dx, dy, dt, ncc, 0, overlap, sharpness, "ic_lk", t0);
+                    let est = self.finalize_estimate(ri, dx, dy, dt, ncc, 0, overlap, sharpness, "ic_lk", &live_kps, t0);
                     return Some(est);
                 }
             }
@@ -1400,7 +1413,7 @@ impl GuidanceTracker {
 
         match best {
             Some((ri, dx, dy, dt, ncc, inliers, overlap, method)) if ncc >= 0.24 => {
-                Some(self.finalize_estimate(ri, dx, dy, dt, ncc, inliers, overlap, sharpness, method, t0))
+                Some(self.finalize_estimate(ri, dx, dy, dt, ncc, inliers, overlap, sharpness, method, &live_kps, t0))
             }
             _ => {
                 self.last_match_idx = None;
@@ -1429,6 +1442,7 @@ impl GuidanceTracker {
         overlap: f32,
         sharpness: f32,
         method: &str,
+        live_kps: &[OrientedKeypoint],
         t0: Instant,
     ) -> AlignmentEstimate {
         // Exponential smoothing for steady HUD guidance arrow
@@ -1464,6 +1478,45 @@ impl GuidanceTracker {
 
         let confidence = (ncc * 0.75 + (inliers.min(25) as f32 / 25.0) * 0.25).clamp(0.0, 1.0);
         let r = &self.references[ri];
+
+        // Project top 24 reference landmarks into live frame coordinates for Hybrid #4 overlay
+        let cx = GUIDE_W as f32 * 0.5;
+        let cy = GUIDE_H as f32 * 0.5;
+        let c = sdt.cos();
+        let s = sdt.sin();
+        let inv_w = 1.0 / (GUIDE_W as f32);
+        let inv_h = 1.0 / (GUIDE_H as f32);
+        let mut landmarks = Vec::with_capacity(24);
+        for kp in r.keypoints.iter().take(24) {
+            let xc = kp.x - cx;
+            let yc = kp.y - cy;
+            let px = cx + c * xc - s * yc + sdx;
+            let py = cy + s * xc + c * yc + sdy;
+            if px < 0.0 || py < 0.0 || px >= GUIDE_W as f32 || py >= GUIDE_H as f32 {
+                continue;
+            }
+            let mut best_d2 = 25.0f32; // 5 px snap radius
+            let mut lx = px;
+            let mut ly = py;
+            let mut matched = false;
+            for lkp in live_kps {
+                let d2 = (lkp.x - px) * (lkp.x - px) + (lkp.y - py) * (lkp.y - py);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    lx = lkp.x;
+                    ly = lkp.y;
+                    matched = true;
+                }
+            }
+            landmarks.push(LandmarkPoint {
+                ref_x: (kp.x * inv_w).clamp(0.0, 1.0),
+                ref_y: (kp.y * inv_h).clamp(0.0, 1.0),
+                live_x: (lx * inv_w).clamp(0.0, 1.0),
+                live_y: (ly * inv_h).clamp(0.0, 1.0),
+                matched,
+            });
+        }
+
         AlignmentEstimate {
             matched_scan_id: r.scan_id.clone(),
             matched_label: r.label.clone(),
@@ -1480,6 +1533,7 @@ impl GuidanceTracker {
             sharpness,
             method: method.to_string(),
             elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            landmarks,
         }
     }
 }

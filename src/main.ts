@@ -155,6 +155,7 @@ interface ScanState {
   guidanceCandidates: GuidanceScanCandidate[];
   guidanceSelectedPaths: string[];
   guidanceOpacity: number;
+  guidanceShowLandmarks: boolean;
   guidanceAutoCapture: boolean;
   guidanceBusy: boolean;
   guidanceEstimate: AlignmentEstimate | null;
@@ -366,6 +367,7 @@ const state: AppState = {
     guidanceCandidates: [],
     guidanceSelectedPaths: [],
     guidanceOpacity: 0.25,
+    guidanceShowLandmarks: true,
     guidanceAutoCapture: false,
     guidanceBusy: false,
     guidanceEstimate: null,
@@ -988,20 +990,169 @@ async function handleSetGuidanceEnabled(enabled: boolean): Promise<void> {
   }
 }
 
+function formatMoveCue(dxMm: number, dyMm: number, dthetaDeg: number): string {
+  const parts: string[] = [];
+  if (Math.abs(dxMm) >= 0.35) {
+    parts.push(dxMm > 0 ? "Right" : "Left");
+  }
+  if (Math.abs(dyMm) >= 0.35) {
+    parts.push(dyMm > 0 ? "Down" : "Up");
+  }
+  const distMm = Math.hypot(dxMm, dyMm);
+  if (parts.length > 0) {
+    return `Move ${parts.join(" & ")} · ${distMm.toFixed(1)} mm`;
+  }
+  if (Math.abs(dthetaDeg) >= 2.0) {
+    return `Rotate ${dthetaDeg > 0 ? "CW" : "CCW"} ${Math.abs(dthetaDeg).toFixed(0)}°`;
+  }
+  return "Fine-tuning alignment…";
+}
+
+function renderGuidanceVectorSvg(
+  svg: SVGSVGElement,
+  est: AlignmentEstimate | null,
+  enabled: boolean,
+  showLandmarks: boolean
+): void {
+  if (!enabled || !est || est.state === "searching") {
+    svg.classList.add("hidden");
+    svg.innerHTML = "";
+    return;
+  }
+
+  svg.classList.remove("hidden");
+  const W = 272;
+  const H = 336;
+  const cx = W * 0.5;
+  const cy = H * 0.5;
+  const distMm = Math.hypot(est.dx_mm, est.dy_mm);
+  const parts: string[] = [];
+
+  // Layer 1 (Optional): Color-coded top-24 skin landmark constellation & tether lines
+  if (showLandmarks && est.landmarks && est.landmarks.length > 0) {
+    const lmLines: string[] = [];
+    const lmDots: string[] = [];
+    for (const lm of est.landmarks) {
+      const rx = lm.ref_x * W;
+      const ry = lm.ref_y * H;
+      const lx = lm.live_x * W;
+      const ly = lm.live_y * H;
+      const resid = Math.hypot(lx - rx, ly - ry);
+      const aligned = est.state === "locked" || resid < 4.5;
+      const dotColor = aligned ? "#34d399" : lm.matched ? "#f59e0b" : "#94a3b8";
+
+      if (resid >= 1.5) {
+        lmLines.push(
+          `<line x1="${lx.toFixed(1)}" y1="${ly.toFixed(1)}" x2="${rx.toFixed(1)}" y2="${ry.toFixed(1)}" stroke="${dotColor}" stroke-opacity="0.6" stroke-width="1.2" stroke-dasharray="${lm.matched ? "" : "2 2"}" />`
+        );
+      }
+      // Target reference ring (cyan) + live landmark dot (amber -> emerald on lock)
+      lmDots.push(
+        `<circle cx="${rx.toFixed(1)}" cy="${ry.toFixed(1)}" r="3.4" fill="none" stroke="#38bdf8" stroke-opacity="0.85" stroke-width="1.2" />` +
+          `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.6" fill="${dotColor}" stroke="rgba(0,0,0,0.65)" stroke-width="0.9" />`
+      );
+    }
+    parts.push(`<g class="gv-landmarks">${lmLines.join("")}${lmDots.join("")}</g>`);
+  }
+
+  if (est.state === "locked") {
+    parts.push(`
+      <g transform="translate(${cx}, ${cy})">
+        <circle cx="0" cy="0" r="42" fill="none" stroke="rgba(0,0,0,0.55)" stroke-width="5.5" />
+        <circle cx="0" cy="0" r="42" fill="none" stroke="#34d399" stroke-width="2.8" />
+        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="rgba(0,0,0,0.6)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+        <rect x="-72" y="106" width="144" height="24" rx="12" fill="rgba(16, 24, 20, 0.84)" stroke="#34d399" stroke-width="1.1" />
+        <text x="0" y="122" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">Aligned · Hold steady</text>
+      </g>
+    `);
+    svg.innerHTML = parts.join("");
+    return;
+  }
+
+  const color = est.state === "aligning" ? "#38bdf8" : "#f59e0b";
+  const textFill = est.state === "aligning" ? "#e0f2fe" : "#fef3c7";
+
+  // Layer 2: Floating Docking Target Brackets offset by (dx_px, dy_px, dtheta_deg)
+  const dockX = Math.max(-72, Math.min(72, est.dx_px));
+  const dockY = Math.max(-88, Math.min(88, est.dy_px));
+  const b = 34;
+  const t = 11;
+  parts.push(`
+    <g transform="translate(${(cx + dockX).toFixed(1)}, ${(cy + dockY).toFixed(1)}) rotate(${est.dtheta_deg.toFixed(1)})" opacity="0.88">
+      <path d="M ${-b} ${-b + t} L ${-b} ${-b} L ${-b + t} ${-b} M ${b - t} ${-b} L ${b} ${-b} L ${b} ${-b + t} M ${b} ${b - t} L ${b} ${b} L ${b - t} ${b} M ${-b + t} ${b} L ${-b} ${b} L ${-b} ${b - t}"
+            fill="none" stroke="rgba(0,0,0,0.55)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M ${-b} ${-b + t} L ${-b} ${-b} L ${-b + t} ${-b} M ${b - t} ${-b} L ${b} ${-b} L ${b} ${-b + t} M ${b} ${b - t} L ${b} ${b} L ${b - t} ${b} M ${-b + t} ${b} L ${-b} ${b} L ${-b} ${b - t}"
+            fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="0" cy="0" r="3" fill="${color}" />
+    </g>
+  `);
+
+  // Layer 3: Fixed Center Origin Reticle + Directional Arrow + Rotation Arc + Cue Pill
+  const centerParts: string[] = [];
+  centerParts.push(
+    `<circle cx="0" cy="0" r="9" fill="rgba(0,0,0,0.35)" stroke="${color}" stroke-width="1.8" stroke-dasharray="3 2" />`
+  );
+
+  if (distMm >= 0.25) {
+    const angleDeg = (Math.atan2(est.dy_mm, est.dx_mm) * 180) / Math.PI;
+    const len = Math.max(24, Math.min(92, distMm * 22));
+    const shaftEnd = len - 12;
+    centerParts.push(`
+      <g transform="rotate(${angleDeg.toFixed(1)})">
+        <line x1="11" y1="0" x2="${shaftEnd.toFixed(1)}" y2="0" stroke="rgba(0,0,0,0.65)" stroke-width="6.5" stroke-linecap="round" />
+        <polygon points="${len.toFixed(1)},0 ${(shaftEnd - 3).toFixed(1)},-9 ${(shaftEnd - 3).toFixed(1)},9" fill="rgba(0,0,0,0.65)" />
+        <line x1="11" y1="0" x2="${shaftEnd.toFixed(1)}" y2="0" stroke="${color}" stroke-width="3.4" stroke-linecap="round" />
+        <polygon points="${len.toFixed(1)},0 ${(shaftEnd - 1).toFixed(1)},-7 ${(shaftEnd - 1).toFixed(1)},7" fill="${color}" />
+      </g>
+    `);
+  }
+
+  if (Math.abs(est.dtheta_deg) >= 2.0) {
+    const cw = est.dtheta_deg > 0;
+    const arcPath = cw
+      ? "M -38 -52 A 64 64 0 0 1 38 -52"
+      : "M 38 -52 A 64 64 0 0 0 -38 -52";
+    const tipX = cw ? 38 : -38;
+    const headPts = cw
+      ? `${tipX + 5},-48 ${tipX - 5},-58 ${tipX - 3},-45`
+      : `${tipX - 5},-48 ${tipX + 5},-58 ${tipX + 3},-45`;
+    centerParts.push(`
+      <path d="${arcPath}" fill="none" stroke="rgba(0,0,0,0.6)" stroke-width="5" stroke-linecap="round" />
+      <path d="${arcPath}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" />
+      <polygon points="${headPts}" fill="${color}" />
+      <rect x="-32" y="-88" width="64" height="19" rx="9.5" fill="rgba(15, 23, 42, 0.84)" stroke="${color}" stroke-width="1" />
+      <text x="0" y="-75" text-anchor="middle" fill="${textFill}" font-size="10" font-weight="600" font-family="system-ui, sans-serif">${cw ? "↻" : "↺"} ${Math.abs(est.dtheta_deg).toFixed(0)}°</text>
+    `);
+  }
+
+  const cue = formatMoveCue(est.dx_mm, est.dy_mm, est.dtheta_deg);
+  centerParts.push(`
+    <rect x="-102" y="108" width="204" height="24" rx="12" fill="rgba(15, 23, 42, 0.86)" stroke="${color}" stroke-width="1.1" />
+    <text x="0" y="124" text-anchor="middle" fill="${textFill}" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${escapeHtml(cue)}</text>
+  `);
+
+  parts.push(`<g transform="translate(${cx}, ${cy})">${centerParts.join("")}</g>`);
+  svg.innerHTML = parts.join("");
+}
+
 function updateGuidanceHud(): void {
   const ghost = document.querySelector<HTMLCanvasElement>("#ghost-canvas");
   const hud = document.querySelector<HTMLDivElement>("#guidance-hud");
+  const vecSvg = document.querySelector<SVGSVGElement>("#guidance-vector-overlay");
   const s = state.scan;
   if (!ghost || !hud) return;
 
   if (!s.guidanceEnabled) {
     ghost.classList.add("hidden");
     hud.classList.add("hidden");
+    if (vecSvg) renderGuidanceVectorSvg(vecSvg, null, false, s.guidanceShowLandmarks);
     return;
   }
 
   const est = s.guidanceEstimate;
   hud.classList.remove("hidden");
+  if (vecSvg) renderGuidanceVectorSvg(vecSvg, est, true, s.guidanceShowLandmarks);
 
   if (!est) {
     ghost.classList.add("hidden");
@@ -1892,6 +2043,7 @@ function renderScanView(): string {
         <div class="viewport-stage">
           <canvas id="preview-canvas" width="560" height="680"></canvas>
           <canvas id="ghost-canvas" class="ghost-canvas ${s.guidanceEnabled ? "" : "hidden"}" width="272" height="336"></canvas>
+          <svg id="guidance-vector-overlay" class="guidance-vector hidden" viewBox="0 0 272 336" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
 
           <div id="guidance-hud" class="guidance-hud ${s.guidanceEnabled ? "" : "hidden"}" data-state="searching"></div>
 
@@ -2005,6 +2157,10 @@ function renderScanView(): string {
               </div>
               <input id="slider-ghost-opacity" type="range" min="0" max="0.6" step="0.05" value="${s.guidanceOpacity}" />
             </div>
+            <label class="checkbox-row">
+              <span>Show landmark point cloud</span>
+              <input id="chk-guidance-landmarks" type="checkbox" ${s.guidanceShowLandmarks ? "checked" : ""} />
+            </label>
             <label class="checkbox-row">
               <span>Auto-capture when locked</span>
               <input id="chk-guidance-autocap" type="checkbox" ${s.guidanceAutoCapture ? "checked" : ""} />
@@ -3291,6 +3447,12 @@ function bindEvents(): void {
       state.scan.guidanceOpacity = v;
       const lbl = document.querySelector<HTMLSpanElement>("#val-ghost-opacity");
       if (lbl) lbl.textContent = `${Math.round(v * 100)}%`;
+      updateGuidanceHud();
+    });
+
+    const landmarksChk = document.querySelector<HTMLInputElement>("#chk-guidance-landmarks");
+    landmarksChk?.addEventListener("change", () => {
+      state.scan.guidanceShowLandmarks = landmarksChk.checked;
       updateGuidanceHud();
     });
 
