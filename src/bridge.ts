@@ -377,7 +377,8 @@ export async function authRegister(
 export async function authLogin(
   serverUrl: string,
   email: string,
-  password: string
+  password: string,
+  totpCode?: string
 ): Promise<CloudSessionView> {
   const normalized = serverUrl.trim().replace(/\/+$/, "");
   if (isTauriRuntime()) {
@@ -385,6 +386,7 @@ export async function authLogin(
       serverUrl: normalized,
       email: email.trim(),
       password,
+      totpCode: totpCode?.trim() || null,
     });
   }
   const data = await browserFetchJson<{
@@ -395,7 +397,11 @@ export async function authLogin(
     "/api/v1/auth/login",
     {
       method: "POST",
-      body: JSON.stringify({ email: email.trim(), password }),
+      body: JSON.stringify({
+        email: email.trim(),
+        password,
+        totp_code: totpCode?.trim() || undefined,
+      }),
     },
     normalized
   );
@@ -757,6 +763,80 @@ export async function authDeleteAccount(password?: string): Promise<string> {
     refresh_token: null,
     user: null,
   });
+  return resp.detail;
+}
+
+export async function authMfaStatus(): Promise<{
+  totp_enabled: boolean;
+  backup_codes_remaining: number;
+  passkeys: Array<{
+    id: string;
+    label: string;
+    created_at: string;
+    last_used_at: string | null;
+  }>;
+}> {
+  if (isTauriRuntime()) {
+    return invoke("auth_mfa_status");
+  }
+  return browserFetchJson("/api/v1/auth/mfa/status");
+}
+
+export async function authTotpSetup(): Promise<{
+  secret: string;
+  otpauth_uri: string;
+}> {
+  if (isTauriRuntime()) {
+    return invoke("auth_totp_setup");
+  }
+  return browserFetchJson("/api/v1/auth/totp/setup", { method: "POST" });
+}
+
+export async function authTotpConfirm(code: string): Promise<{
+  status: string;
+  totp_enabled: boolean;
+  backup_codes: string[];
+}> {
+  if (isTauriRuntime()) {
+    return invoke("auth_totp_confirm", { code: code.trim() });
+  }
+  return browserFetchJson("/api/v1/auth/totp/confirm", {
+    method: "POST",
+    body: JSON.stringify({ code: code.trim() }),
+  });
+}
+
+export async function authTotpDisable(
+  password: string,
+  code?: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("auth_totp_disable", {
+      password,
+      code: code?.trim() || null,
+    });
+  }
+  const resp = await browserFetchJson<{ status: string; detail: string }>(
+    "/api/v1/auth/totp/disable",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        password,
+        code: code?.trim() || undefined,
+      }),
+    }
+  );
+  return resp.detail;
+}
+
+export async function authDeletePasskey(passkeyId: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("auth_delete_passkey", { passkeyId });
+  }
+  const resp = await browserFetchJson<{ status: string; detail: string }>(
+    `/api/v1/auth/passkeys/${encodeURIComponent(passkeyId)}`,
+    { method: "DELETE" }
+  );
   return resp.detail;
 }
 

@@ -1059,11 +1059,12 @@ async fn auth_login(
     server_url: String,
     email: String,
     password: String,
+    totp_code: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<CloudSessionView, String> {
     let mut client = LoupeServerClient::new(&server_url).map_err(|e| e.to_string())?;
     let tokens = client
-        .login(email.trim(), &password)
+        .login_with_totp(email.trim(), &password, totp_code.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     let user = match tokens.user {
@@ -1385,6 +1386,58 @@ async fn auth_delete_account(
 }
 
 #[tauri::command]
+async fn auth_mfa_status(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<serde_json::Value, String> {
+    let client = cloud.authed_client().await?;
+    client.get_mfa_status().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_totp_setup(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<serde_json::Value, String> {
+    let client = cloud.authed_client().await?;
+    client.totp_setup().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_totp_confirm(
+    code: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<serde_json::Value, String> {
+    let client = cloud.authed_client().await?;
+    client.totp_confirm(&code).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_totp_disable(
+    password: String,
+    code: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<String, String> {
+    let client = cloud.authed_client().await?;
+    let resp = client
+        .totp_disable(&password, code.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.detail)
+}
+
+#[tauri::command]
+async fn auth_delete_passkey(
+    passkey_id: String,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<String, String> {
+    let client = cloud.authed_client().await?;
+    let resp = client
+        .delete_passkey(passkey_id.trim())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.detail)
+}
+
+#[tauri::command]
 async fn request_ai_feedback(
     body_site_label: Option<String>,
     metrics: serde_json::Value,
@@ -1488,6 +1541,11 @@ pub fn run() {
             auth_forgot_password,
             auth_export_data,
             auth_delete_account,
+            auth_mfa_status,
+            auth_totp_setup,
+            auth_totp_confirm,
+            auth_totp_disable,
+            auth_delete_passkey,
             request_ai_feedback,
             export_analysis_report
         ])

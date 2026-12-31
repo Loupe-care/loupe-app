@@ -76,6 +76,8 @@ struct RegisterRequest<'a> {
 struct LoginRequest<'a> {
     email: &'a str,
     password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    totp_code: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -320,12 +322,27 @@ impl LoupeServerClient {
     }
 
     /// Sign in and cache the bearer access token (`POST /api/v1/auth/login`).
+    /// Authenticate with email + password (and optional TOTP/backup code) (`POST /api/v1/auth/login`).
     pub async fn login(&mut self, email: &str, password: &str) -> Result<AuthTokens, LoupeError> {
+        self.login_with_totp(email, password, None).await
+    }
+
+    /// Authenticate with email + password + optional 6-digit TOTP or backup code.
+    pub async fn login_with_totp(
+        &mut self,
+        email: &str,
+        password: &str,
+        totp_code: Option<&str>,
+    ) -> Result<AuthTokens, LoupeError> {
         let url = self.endpoint("/api/v1/auth/login")?;
         let resp = self
             .http
             .post(url)
-            .json(&LoginRequest { email, password })
+            .json(&LoginRequest {
+                email,
+                password,
+                totp_code: totp_code.map(str::trim).filter(|c| !c.is_empty()),
+            })
             .send()
             .await?;
         let tokens: AuthTokens = parse_json_response(resp).await?;
@@ -522,6 +539,56 @@ impl LoupeServerClient {
             builder = builder.json(&serde_json::json!({ "password": pw }));
         }
         let resp = builder.send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Fetch MFA status (TOTP + registered passkeys) (`GET /api/v1/auth/mfa/status`).
+    pub async fn get_mfa_status(&self) -> Result<serde_json::Value, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/mfa/status")?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Begin TOTP authenticator setup (`POST /api/v1/auth/totp/setup`).
+    pub async fn totp_setup(&self) -> Result<serde_json::Value, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/totp/setup")?;
+        let resp = self.apply_auth(self.http.post(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Confirm TOTP setup with a 6-digit code (`POST /api/v1/auth/totp/confirm`).
+    pub async fn totp_confirm(&self, code: &str) -> Result<serde_json::Value, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/totp/confirm")?;
+        let resp = self
+            .apply_auth(self.http.post(url))
+            .json(&serde_json::json!({ "code": code.trim() }))
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Disable TOTP authenticator (`POST /api/v1/auth/totp/disable`).
+    pub async fn totp_disable(
+        &self,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<StatusMessageResponse, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/totp/disable")?;
+        let resp = self
+            .apply_auth(self.http.post(url))
+            .json(&serde_json::json!({
+                "password": password,
+                "code": code.map(str::trim).filter(|c| !c.is_empty()),
+            }))
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Remove a registered passkey (`DELETE /api/v1/auth/passkeys/{id}`).
+    pub async fn delete_passkey(&self, passkey_id: &str) -> Result<StatusMessageResponse, LoupeError> {
+        let url = self.endpoint(&format!("/api/v1/auth/passkeys/{passkey_id}"))?;
+        let resp = self.apply_auth(self.http.delete(url)).send().await?;
         parse_json_response(resp).await
     }
 
