@@ -370,3 +370,10 @@ export interface AnalysisHistoryPoint {
   body_site_label: string | null;
   scores: CosmeticScores;
 }
+
+export interface AiFeedbackResponse {
+  model: string;
+  summary: string;
+  disclaimer: string;
+  stateless: boolean;
+}

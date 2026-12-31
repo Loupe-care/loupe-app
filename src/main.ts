@@ -1,6 +1,7 @@
 import "./styles.css";
 import {
   analyzeLocalCapture,
+  authForgotPassword,
   authLogin,
   authLogout,
   authRegister,
@@ -27,6 +28,7 @@ import {
   packageBurstToLoupe,
   processUploadQueue,
   removeUploadQueueItem,
+  requestAiFeedback,
   SAMPLE_LOCAL_CAPTURES,
   setDeviceConfig,
   setGuidanceConfig,
@@ -60,6 +62,7 @@ import {
   PREVIEW_RES_FULL_1120,
   WIRE_XPORT_USB,
   WIRE_XPORT_WIFI,
+  type AiFeedbackResponse,
   type AlignmentEstimate,
   type AnalysisHistoryPoint,
   type AppTab,
@@ -184,10 +187,16 @@ interface AppState {
   tab: AppTab;
   themeMode: ThemeMode;
   profile: ServerProfile;
-  authMode: "login" | "register";
+  authMode: "login" | "register" | "forgot";
   authUser: UserSummary | null;
   authError: string | null;
+  authNotice: string | null;
   authBusy: boolean;
+  aiQuestion: string;
+  aiByoKey: string;
+  aiBusy: boolean;
+  aiError: string | null;
+  aiFeedback: AiFeedbackResponse | null;
   capabilities: ServerCapabilities | null;
   discoveryStatus: string | null;
   discoveryError: string | null;
@@ -248,7 +257,13 @@ const state: AppState = {
   authMode: "login",
   authUser: null,
   authError: null,
+  authNotice: null,
   authBusy: false,
+  aiQuestion: "",
+  aiByoKey: "",
+  aiBusy: false,
+  aiError: null,
+  aiFeedback: null,
   capabilities: null,
   discoveryStatus: null,
   discoveryError: null,
@@ -1378,6 +1393,42 @@ async function hydrateCloudSession(): Promise<void> {
   }
 }
 
+async function handleRequestAiFeedback(): Promise<void> {
+  const local = state.localAnalysis;
+  const cloudRes = state.selectedResults?.results.find(
+    (r) => Object.keys(r.metrics_json ?? {}).length > 0
+  );
+  const metrics = local
+    ? { ...local.scores, ...local.metrics }
+    : cloudRes
+      ? cloudRes.metrics_json
+      : {};
+  if (Object.keys(metrics).length === 0) {
+    state.aiError = "Run a local analysis or open a processed cloud capture first.";
+    render();
+    return;
+  }
+  const siteLabel =
+    state.bodySites.find((s) => s.id === state.selectedBodySiteId)?.label ?? undefined;
+  state.aiBusy = true;
+  state.aiError = null;
+  state.aiFeedback = null;
+  render();
+  try {
+    state.aiFeedback = await requestAiFeedback({
+      bodySiteLabel: siteLabel,
+      metrics,
+      userQuestion: state.aiQuestion || undefined,
+      byoApiKey: state.aiByoKey || undefined,
+    });
+  } catch (err) {
+    state.aiError = err instanceof Error ? err.message : "AI feedback request failed.";
+  } finally {
+    state.aiBusy = false;
+    render();
+  }
+}
+
 async function handleAuthSubmit(
   email: string,
   password: string,
@@ -1385,10 +1436,15 @@ async function handleAuthSubmit(
 ): Promise<void> {
   state.authBusy = true;
   state.authError = null;
+  state.authNotice = null;
   state.statusBanner = null;
   render();
 
   try {
+    if (state.authMode === "forgot") {
+      state.authNotice = await authForgotPassword(state.profile.serverUrl, email);
+      return;
+    }
     const sess =
       state.authMode === "register"
         ? await authRegister(state.profile.serverUrl, email, password, displayName)
@@ -2025,21 +2081,30 @@ function renderAuthView(): string {
       </section>
 
       <section class="card">
-        <h2>${state.authMode === "register" ? "Create Account" : "Account Sign In"}</h2>
+        <h2>${
+          state.authMode === "register"
+            ? "Create Account"
+            : state.authMode === "forgot"
+              ? "Reset Password"
+              : "Account Sign In"
+        }</h2>
         <p class="subtitle">
           ${
             state.profile.localOnlyMode
               ? "Offline Local-Only Mode is active. No account is required."
-              : `Authenticating against ${escapeHtml(state.profile.serverUrl)}`
+              : state.authMode === "forgot"
+                ? `Enter your account email and ${escapeHtml(state.profile.serverUrl)} will send a single-use reset link.`
+                : `Authenticating against ${escapeHtml(state.profile.serverUrl)}`
           }
         </p>
 
         ${
           !state.profile.authenticated && !state.profile.localOnlyMode
             ? `
-          <div class="row" style="margin-bottom: 12px;">
+          <div class="row" style="margin-bottom: 12px; flex-wrap: wrap;">
             <button type="button" id="auth-mode-login" class="btn compact ${state.authMode === "login" ? "" : "secondary"}">Sign In</button>
             <button type="button" id="auth-mode-register" class="btn compact ${state.authMode === "register" ? "" : "secondary"}">Create Account</button>
+            <button type="button" id="auth-mode-forgot" class="btn compact ${state.authMode === "forgot" ? "" : "secondary"}">Forgot Password?</button>
           </div>
         `
             : ""
@@ -2072,6 +2137,9 @@ function renderAuthView(): string {
               required
             />
           </div>
+          ${
+            state.authMode !== "forgot"
+              ? `
           <div class="field">
             <label for="password-input">Password</label>
             <input
@@ -2083,16 +2151,21 @@ function renderAuthView(): string {
               required
             />
           </div>
+          `
+              : ""
+          }
           <div class="row">
             <button type="submit" class="btn" ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}>
               ${
                 state.authBusy
                   ? "Working..."
-                  : state.authMode === "register"
-                    ? "Create Account"
-                    : state.profile.authenticated
-                      ? "Re-Authenticate"
-                      : "Sign In"
+                  : state.authMode === "forgot"
+                    ? "Send Reset Link"
+                    : state.authMode === "register"
+                      ? "Create Account"
+                      : state.profile.authenticated
+                        ? "Re-Authenticate"
+                        : "Sign In"
               }
             </button>
             ${
@@ -2103,6 +2176,7 @@ function renderAuthView(): string {
           </div>
         </form>
 
+        ${state.authNotice ? `<div class="alert ok" style="margin-top: 12px;">${escapeHtml(state.authNotice)}</div>` : ""}
         ${state.authError ? `<div class="alert err" style="margin-top: 12px;">${escapeHtml(state.authError)}</div>` : ""}
         ${
           state.profile.authenticated
@@ -2338,6 +2412,35 @@ function renderTrendAndExportsCard(): string {
           )
           .join("")}
       </div>
+    </section>
+  `;
+}
+
+function renderAiInsightsCard(): string {
+  return `
+    <section class="card" style="margin-bottom: 14px;">
+      <div class="item-header" style="margin-bottom: 8px;">
+        <div>
+          <h3>Cosmetic AI Insights (Stateless)</h3>
+          <div class="muted" style="font-size: 12px;">Sends numeric metrics only — never raw images. Cosmetic appearance guidance only.</div>
+        </div>
+        <button id="ai-feedback-btn" class="btn secondary compact" type="button" ${state.aiBusy ? "disabled" : ""}>
+          ${state.aiBusy ? "Generating..." : "Generate Insights"}
+        </button>
+      </div>
+      <div class="row" style="gap: 8px; flex-wrap: wrap;">
+        <input id="ai-question-input" type="text" placeholder="Optional question (e.g. Focus on evenness & redness)" value="${escapeHtml(state.aiQuestion)}" style="flex: 2; min-width: 220px;" />
+        <input id="ai-byo-key-input" type="password" placeholder="Optional BYO X-AI-Api-Key (session only)" value="${escapeHtml(state.aiByoKey)}" style="flex: 1; min-width: 180px;" />
+      </div>
+      ${state.aiError ? `<div class="alert err" style="margin-top: 10px;">${escapeHtml(state.aiError)}</div>` : ""}
+      ${
+        state.aiFeedback
+          ? `<div class="alert ok" style="margin-top: 10px;">
+              <div style="white-space: pre-wrap;">${escapeHtml(state.aiFeedback.summary)}</div>
+              <div class="muted" style="margin-top: 6px; font-size: 11.5px;">${escapeHtml(state.aiFeedback.model)} · ${escapeHtml(state.aiFeedback.disclaimer)}</div>
+            </div>`
+          : ""
+      }
     </section>
   `;
 }
@@ -2688,6 +2791,7 @@ function renderCapturesView(): string {
 
     ${renderTrendAndExportsCard()}
     ${renderUploadQueueCard()}
+    ${canCloud ? renderAiInsightsCard() : ""}
     ${
       canCloud
         ? `
@@ -3151,13 +3255,34 @@ function bindEvents(): void {
   document.querySelector("#auth-mode-login")?.addEventListener("click", () => {
     state.authMode = "login";
     state.authError = null;
+    state.authNotice = null;
     render();
   });
 
   document.querySelector("#auth-mode-register")?.addEventListener("click", () => {
     state.authMode = "register";
     state.authError = null;
+    state.authNotice = null;
     render();
+  });
+
+  document.querySelector("#auth-mode-forgot")?.addEventListener("click", () => {
+    state.authMode = "forgot";
+    state.authError = null;
+    state.authNotice = null;
+    render();
+  });
+
+  document.querySelector("#ai-question-input")?.addEventListener("input", (ev) => {
+    state.aiQuestion = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector("#ai-byo-key-input")?.addEventListener("input", (ev) => {
+    state.aiByoKey = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector("#ai-feedback-btn")?.addEventListener("click", () => {
+    void handleRequestAiFeedback();
   });
 
   const loginForm = document.querySelector<HTMLFormElement>("#login-form");
@@ -3166,7 +3291,7 @@ function bindEvents(): void {
     const email = document.querySelector<HTMLInputElement>("#email-input")?.value.trim();
     const password = document.querySelector<HTMLInputElement>("#password-input")?.value ?? "";
     const displayName = document.querySelector<HTMLInputElement>("#display-name-input")?.value;
-    if (!email || !password) return;
+    if (!email || (state.authMode !== "forgot" && !password)) return;
     const urlInput = document.querySelector<HTMLInputElement>("#server-url-input");
     if (urlInput && urlInput.value.trim()) {
       state.profile.serverUrl = urlInput.value.trim();

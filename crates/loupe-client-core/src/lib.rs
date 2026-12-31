@@ -22,9 +22,10 @@ pub use archive::{
     LoupeArchive, Telemetry, VerificationReport, DEV_LOCAL_CA_KEY_ID, FIRMWARE_FRAME_SPECS,
 };
 pub use client::{
-    AnalysisResultSummary, AuthTokens, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
-    CaptureUploadResponse, DeviceChallenge, DeviceClaimRequest, DeviceSummary, LoupeServerClient,
-    ServerCapabilities, ServerProfile, UserSummary, DEFAULT_SERVER_URL,
+    AiFeedbackRequest, AiFeedbackResponse, AnalysisResultSummary, AuthTokens, BodySiteSummary,
+    CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DeviceChallenge,
+    DeviceClaimRequest, DeviceSummary, LoupeServerClient, ServerCapabilities, ServerProfile,
+    StatusMessageResponse, UserSummary, DEFAULT_SERVER_URL,
 };
 pub use crypto::{
     build_auth_challenge_message, canonical_cert_payload, sha256_hex,

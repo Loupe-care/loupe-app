@@ -100,6 +100,39 @@ struct CreateBodySiteRequest<'a> {
     notes: Option<&'a str>,
 }
 
+/// Generic status/detail response (e.g. `POST /api/v1/auth/forgot-password`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusMessageResponse {
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ForgotPasswordRequest<'a> {
+    email: &'a str,
+}
+
+/// Request payload for `POST /api/v1/ai/feedback` (stateless metrics-only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiFeedbackRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_site_label: Option<String>,
+    pub metrics: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longitudinal_deltas: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_question: Option<String>,
+}
+
+/// Response payload from `POST /api/v1/ai/feedback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiFeedbackResponse {
+    pub model: String,
+    pub summary: String,
+    pub disclaimer: String,
+    pub stateless: bool,
+}
+
 /// Response from `POST /api/v1/devices/challenge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceChallenge {
@@ -458,6 +491,33 @@ impl LoupeServerClient {
         let resp = ensure_success(resp).await?;
         Ok(resp.bytes().await?.to_vec())
     }
+
+    /// Request a password-reset email (`POST /api/v1/auth/forgot-password`).
+    pub async fn forgot_password(&self, email: &str) -> Result<StatusMessageResponse, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/forgot-password")?;
+        let resp = self
+            .http
+            .post(url)
+            .json(&ForgotPasswordRequest { email })
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Request stateless cosmetic appearance feedback (`POST /api/v1/ai/feedback`).
+    pub async fn request_ai_feedback(
+        &self,
+        req: &AiFeedbackRequest,
+        byo_api_key: Option<&str>,
+    ) -> Result<AiFeedbackResponse, LoupeError> {
+        let url = self.endpoint("/api/v1/ai/feedback")?;
+        let mut builder = self.apply_auth(self.http.post(url)).json(req);
+        if let Some(key) = byo_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            builder = builder.header("X-AI-Api-Key", key);
+        }
+        let resp = builder.send().await?;
+        parse_json_response(resp).await
+    }
 }
 
 /// Validate and normalize a user-entered server URL (adding trailing `/` for clean joins).
@@ -516,6 +576,22 @@ mod tests {
             client.endpoint("/api/v1/capabilities").unwrap().as_str(),
             "http://localhost:8000/api/v1/capabilities"
         );
+    }
+
+    #[test]
+    fn deserializes_status_and_ai_feedback_responses() {
+        let st: StatusMessageResponse = serde_json::from_str(
+            r#"{"status":"ok","detail":"If an account matches that email, a reset link was sent."}"#,
+        )
+        .unwrap();
+        assert_eq!(st.status, "ok");
+
+        let ai: AiFeedbackResponse = serde_json::from_str(
+            r#"{"model":"gpt-4o-mini","summary":"Looks calm and even.","disclaimer":"Cosmetic appearance insights only.","stateless":true}"#,
+        )
+        .unwrap();
+        assert!(ai.stateless);
+        assert_eq!(ai.model, "gpt-4o-mini");
     }
 
     #[test]

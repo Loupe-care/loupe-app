@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   PKT_FLAG_RAW_CFA,
+  type AiFeedbackResponse,
   type AlignmentEstimate,
   type BodySiteSummary,
   type BurstCaptureSummary,
@@ -705,6 +706,60 @@ export async function exportAnalysisReport(
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   return filename;
+}
+
+export async function authForgotPassword(
+  serverUrl: string,
+  email: string
+): Promise<string> {
+  const normalized = serverUrl.trim().replace(/\/+$/, "");
+  if (isTauriRuntime()) {
+    return invoke<string>("auth_forgot_password", {
+      serverUrl: normalized,
+      email: email.trim(),
+    });
+  }
+  const resp = await browserFetchJson<{ status: string; detail: string }>(
+    "/api/v1/auth/forgot-password",
+    {
+      method: "POST",
+      body: JSON.stringify({ email: email.trim() }),
+    },
+    normalized
+  );
+  return resp.detail;
+}
+
+export async function requestAiFeedback(params: {
+  bodySiteLabel?: string;
+  metrics: Record<string, unknown>;
+  longitudinalDeltas?: Record<string, unknown>;
+  userQuestion?: string;
+  byoApiKey?: string;
+}): Promise<AiFeedbackResponse> {
+  if (isTauriRuntime()) {
+    return invoke<AiFeedbackResponse>("request_ai_feedback", {
+      bodySiteLabel: params.bodySiteLabel?.trim() || null,
+      metrics: params.metrics,
+      longitudinalDeltas: params.longitudinalDeltas ?? null,
+      userQuestion: params.userQuestion?.trim() || null,
+      byoApiKey: params.byoApiKey?.trim() || null,
+    });
+  }
+  const headers: Record<string, string> = {};
+  if (params.byoApiKey?.trim()) {
+    headers["X-AI-Api-Key"] = params.byoApiKey.trim();
+  }
+  return browserFetchJson<AiFeedbackResponse>("/api/v1/ai/feedback", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      body_site_label: params.bodySiteLabel?.trim() || undefined,
+      metrics: params.metrics,
+      longitudinal_deltas: params.longitudinalDeltas ?? undefined,
+      user_question: params.userQuestion?.trim() || undefined,
+    }),
+  });
 }
 
 export const SAMPLE_LOCAL_CAPTURES: LocalCaptureEntry[] = [

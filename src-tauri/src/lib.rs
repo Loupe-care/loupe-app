@@ -13,12 +13,12 @@ use loupe_client_core::analysis::{
 };
 use loupe_client_core::vision::{AlignmentEstimate, GuidanceTracker, ReferenceFingerprint};
 use loupe_client_core::{
-    current_utc_rfc3339, now_unix_secs, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
-    CaptureUploadResponse, DemosaicConfig, DemosaicContext, DevSigningBundle, DeviceCert,
-    DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive,
-    LoupeServerClient, PixelLayout, PreviewFrame, QueuedUpload, RspHelloAck, ServerCapabilities,
-    UploadQueue, UserSummary, VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL,
-    DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
+    current_utc_rfc3339, now_unix_secs, AiFeedbackRequest, AiFeedbackResponse, BodySiteSummary,
+    CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig, DemosaicContext,
+    DevSigningBundle, DeviceCert, DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession,
+    DeviceSummary, LoupeArchive, LoupeServerClient, PixelLayout, PreviewFrame, QueuedUpload,
+    RspHelloAck, ServerCapabilities, UploadQueue, UserSummary, VerificationReport,
+    DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -1346,6 +1346,47 @@ async fn claim_connected_device(
 }
 
 #[tauri::command]
+async fn auth_forgot_password(
+    server_url: String,
+    email: String,
+) -> Result<String, String> {
+    let client = LoupeServerClient::new(server_url.trim()).map_err(|e| e.to_string())?;
+    let resp = client
+        .forgot_password(email.trim())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.detail)
+}
+
+#[tauri::command]
+async fn request_ai_feedback(
+    body_site_label: Option<String>,
+    metrics: serde_json::Value,
+    longitudinal_deltas: Option<serde_json::Value>,
+    user_question: Option<String>,
+    byo_api_key: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<AiFeedbackResponse, String> {
+    let client = cloud.authed_client().await?;
+    let req = AiFeedbackRequest {
+        body_site_label: body_site_label.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }),
+        metrics,
+        longitudinal_deltas,
+        user_question: user_question.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }),
+    };
+    client
+        .request_ai_feedback(&req, byo_api_key.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn export_analysis_report(
     filename: String,
     content: String,
@@ -1418,6 +1459,8 @@ pub fn run() {
             remove_upload_queue_item,
             process_upload_queue,
             claim_connected_device,
+            auth_forgot_password,
+            request_ai_feedback,
             export_analysis_report
         ])
         .run(tauri::generate_context!())
