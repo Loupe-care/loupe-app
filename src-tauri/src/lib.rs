@@ -1359,6 +1359,32 @@ async fn auth_forgot_password(
 }
 
 #[tauri::command]
+async fn auth_export_data(
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<serde_json::Value, String> {
+    let client = cloud.authed_client().await?;
+    client.export_my_data().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn auth_delete_account(
+    password: Option<String>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<String, String> {
+    let client = cloud.authed_client().await?;
+    let resp = client
+        .delete_my_account(password.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = cloud.state.lock().await;
+    guard.access_token = None;
+    guard.refresh_token = None;
+    guard.user = None;
+    cloud.persist(&guard);
+    Ok(resp.detail)
+}
+
+#[tauri::command]
 async fn request_ai_feedback(
     body_site_label: Option<String>,
     metrics: serde_json::Value,
@@ -1460,6 +1486,8 @@ pub fn run() {
             process_upload_queue,
             claim_connected_device,
             auth_forgot_password,
+            auth_export_data,
+            auth_delete_account,
             request_ai_feedback,
             export_analysis_report
         ])

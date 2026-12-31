@@ -504,6 +504,27 @@ impl LoupeServerClient {
         parse_json_response(resp).await
     }
 
+    /// Download the authenticated user's GDPR account export (`GET /api/v1/auth/me/export`).
+    pub async fn export_my_data(&self) -> Result<serde_json::Value, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/me/export")?;
+        let resp = self.apply_auth(self.http.get(url)).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Permanently delete the authenticated user's account (`DELETE /api/v1/auth/me`).
+    pub async fn delete_my_account(
+        &self,
+        password: Option<&str>,
+    ) -> Result<StatusMessageResponse, LoupeError> {
+        let url = self.endpoint("/api/v1/auth/me")?;
+        let mut builder = self.apply_auth(self.http.delete(url));
+        if let Some(pw) = password {
+            builder = builder.json(&serde_json::json!({ "password": pw }));
+        }
+        let resp = builder.send().await?;
+        parse_json_response(resp).await
+    }
+
     /// Request stateless cosmetic appearance feedback (`POST /api/v1/ai/feedback`).
     pub async fn request_ai_feedback(
         &self,

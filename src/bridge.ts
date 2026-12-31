@@ -730,6 +730,36 @@ export async function authForgotPassword(
   return resp.detail;
 }
 
+export async function authExportData(): Promise<Record<string, unknown>> {
+  if (isTauriRuntime()) {
+    return invoke<Record<string, unknown>>("auth_export_data");
+  }
+  return browserFetchJson<Record<string, unknown>>("/api/v1/auth/me/export");
+}
+
+export async function authDeleteAccount(password?: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("auth_delete_account", {
+      password: password ?? null,
+    });
+  }
+  const resp = await browserFetchJson<{ status: string; detail: string }>(
+    "/api/v1/auth/me",
+    {
+      method: "DELETE",
+      body: password !== undefined ? JSON.stringify({ password }) : undefined,
+    }
+  );
+  const prev = readBrowserSession();
+  writeBrowserSession({
+    server_url: prev.server_url,
+    access_token: null,
+    refresh_token: null,
+    user: null,
+  });
+  return resp.detail;
+}
+
 export async function requestAiFeedback(params: {
   bodySiteLabel?: string;
   metrics: Record<string, unknown>;
