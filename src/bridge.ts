@@ -23,6 +23,7 @@ import {
   type LongitudinalComparisonView,
   type PackagedArchiveSummary,
   type PreviewFramePacket,
+  type QueuedUpload,
   type ServerCapabilities,
   type UserSummary,
   type VerificationReport,
@@ -631,6 +632,79 @@ export async function compareLocalCaptures(
     baselinePath,
     followupPath,
   });
+}
+
+// ============================================================================
+// Offline Upload Queue, Live Device Claiming & Pro Report Exports
+// ============================================================================
+
+export async function enqueueUpload(
+  localPath: string,
+  bodySiteId?: string
+): Promise<QueuedUpload> {
+  if (!isTauriRuntime()) {
+    throw new Error("Offline upload queue requires the Tauri runtime.");
+  }
+  return invoke<QueuedUpload>("enqueue_upload", {
+    localPath,
+    bodySiteId: bodySiteId?.trim() || null,
+  });
+}
+
+export async function listUploadQueue(): Promise<QueuedUpload[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<QueuedUpload[]>("list_upload_queue");
+}
+
+export async function removeUploadQueueItem(id: string): Promise<QueuedUpload[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<QueuedUpload[]>("remove_upload_queue_item", { id });
+}
+
+export async function processUploadQueue(): Promise<QueuedUpload[]> {
+  if (!isTauriRuntime()) {
+    throw new Error("Offline upload sync requires the Tauri runtime.");
+  }
+  return invoke<QueuedUpload[]>("process_upload_queue");
+}
+
+export async function claimConnectedDevice(
+  nickname?: string
+): Promise<CloudDeviceSummary> {
+  if (!isTauriRuntime()) {
+    throw new Error("Live hardware claiming requires the Tauri runtime.");
+  }
+  return invoke<CloudDeviceSummary>("claim_connected_device", {
+    nickname: nickname?.trim() || null,
+  });
+}
+
+export async function exportAnalysisReport(
+  filename: string,
+  content: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("export_analysis_report", { filename, content });
+  }
+  const mime = filename.endsWith(".csv")
+    ? "text/csv;charset=utf-8"
+    : filename.endsWith(".html")
+      ? "text/html;charset=utf-8"
+      : "application/json;charset=utf-8";
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
 }
 
 export const SAMPLE_LOCAL_CAPTURES: LocalCaptureEntry[] = [

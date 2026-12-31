@@ -4,11 +4,14 @@ import {
   authLogin,
   authLogout,
   authRegister,
+  claimConnectedDevice,
   compareLocalCaptures,
   connectDevice,
   createBodySite,
   disconnectDevice,
   discoverServer,
+  enqueueUpload,
+  exportAnalysisReport,
   getCaptureResults,
   getCloudSession,
   getGuidanceGhostPreview,
@@ -20,7 +23,10 @@ import {
   listCloudDevices,
   listGuidanceCandidates,
   listLocalCaptures,
+  listUploadQueue,
   packageBurstToLoupe,
+  processUploadQueue,
+  removeUploadQueueItem,
   SAMPLE_LOCAL_CAPTURES,
   setDeviceConfig,
   setGuidanceConfig,
@@ -55,6 +61,7 @@ import {
   WIRE_XPORT_USB,
   WIRE_XPORT_WIFI,
   type AlignmentEstimate,
+  type AnalysisHistoryPoint,
   type AppTab,
   type BodySiteSummary,
   type BurstCaptureSummary,
@@ -71,11 +78,36 @@ import {
   type LocalCaptureEntry,
   type LongitudinalComparisonView,
   type PreviewFramePacket,
+  type QueuedUpload,
   type ServerCapabilities,
   type ServerProfile,
+  type TrendRangeDays,
   type UserSummary,
   type VerificationReport,
 } from "./types";
+
+const ANALYSIS_HISTORY_KEY = "loupe.analysisHistory";
+
+function loadAnalysisHistory(): AnalysisHistoryPoint[] {
+  try {
+    const raw = localStorage.getItem(ANALYSIS_HISTORY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as AnalysisHistoryPoint[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function saveAnalysisHistory(points: AnalysisHistoryPoint[]): void {
+  try {
+    localStorage.setItem(ANALYSIS_HISTORY_KEY, JSON.stringify(points.slice(-60)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const DEFAULT_CLOUD_URL = "https://cloud.loupe.care";
 const LOCAL_SELF_HOST_URL = "http://localhost:8080";
@@ -162,6 +194,16 @@ interface AppState {
   cloudDevices: CloudDeviceSummary[];
   cloudDevicesError: string | null;
   cloudDevicesLoading: boolean;
+  claimingDevice: boolean;
+  claimNickname: string;
+  claimStatus: string | null;
+  uploadQueue: QueuedUpload[];
+  uploadQueueBusy: boolean;
+  uploadQueueError: string | null;
+  analysisHistory: AnalysisHistoryPoint[];
+  trendRangeDays: TrendRangeDays;
+  trendSeriesEnabled: Record<string, boolean>;
+  exportStatus: string | null;
   bodySites: BodySiteSummary[];
   selectedBodySiteId: string;
   cloudSiteFilterId: string;
@@ -213,6 +255,22 @@ const state: AppState = {
   cloudDevices: [],
   cloudDevicesError: null,
   cloudDevicesLoading: false,
+  claimingDevice: false,
+  claimNickname: "",
+  claimStatus: null,
+  uploadQueue: [],
+  uploadQueueBusy: false,
+  uploadQueueError: null,
+  analysisHistory: loadAnalysisHistory(),
+  trendRangeDays: 30,
+  trendSeriesEnabled: {
+    pigmentation: true,
+    redness: true,
+    texture_pores: true,
+    fluorescence: false,
+    shine: false,
+  },
+  exportStatus: null,
   bodySites: [],
   selectedBodySiteId: "",
   cloudSiteFilterId: "",
@@ -1023,6 +1081,7 @@ async function handleAnalyzeLocalPath(path: string): Promise<void> {
       )
     );
     state.localAnalysisMaps = urls;
+    recordLocalAnalysisHistory(summary);
     state.statusBanner = `Analyzed ${summary.frame_count} frames locally in ${summary.elapsed_ms.toFixed(0)} ms.`;
   } catch (err) {
     state.localAnalysisError = err instanceof Error ? err.message : "Local analysis failed.";
@@ -1120,7 +1179,185 @@ async function refreshCloudData(): Promise<void> {
     handleRefreshCloudDevices(),
     handleRefreshBodySites(),
     handleRefreshCloudCaptures(),
+    handleRefreshUploadQueue(),
   ]);
+}
+
+async function handleRefreshUploadQueue(): Promise<void> {
+  try {
+    state.uploadQueue = await listUploadQueue();
+  } catch (err) {
+    state.uploadQueueError =
+      err instanceof Error ? err.message : "Failed to load upload queue.";
+  }
+  render();
+}
+
+async function handleEnqueueUpload(path: string): Promise<void> {
+  state.uploadQueueError = null;
+  try {
+    await enqueueUpload(path, state.selectedBodySiteId || undefined);
+    state.uploadQueue = await listUploadQueue();
+    state.statusBanner = "Added archive to offline sync queue.";
+  } catch (err) {
+    state.uploadQueueError =
+      err instanceof Error ? err.message : "Failed to enqueue archive.";
+  }
+  render();
+}
+
+async function handleProcessUploadQueue(): Promise<void> {
+  state.uploadQueueBusy = true;
+  state.uploadQueueError = null;
+  render();
+  try {
+    state.uploadQueue = await processUploadQueue();
+    await handleRefreshCloudCaptures();
+    const pendingCount = state.uploadQueue.filter((i) => i.status !== "completed").length;
+    state.statusBanner =
+      pendingCount === 0
+        ? "Offline sync queue cleared."
+        : `Sync finished (${pendingCount} item(s) remaining).`;
+  } catch (err) {
+    state.uploadQueueError =
+      err instanceof Error ? err.message : "Offline queue sync failed.";
+  } finally {
+    state.uploadQueueBusy = false;
+    render();
+  }
+}
+
+async function handleRemoveQueueItem(id: string): Promise<void> {
+  try {
+    state.uploadQueue = await removeUploadQueueItem(id);
+  } catch (err) {
+    state.uploadQueueError =
+      err instanceof Error ? err.message : "Failed to remove queued item.";
+  }
+  render();
+}
+
+async function handleClaimConnectedDevice(): Promise<void> {
+  state.claimingDevice = true;
+  state.claimStatus = null;
+  state.cloudDevicesError = null;
+  render();
+  try {
+    const claimed = await claimConnectedDevice(state.claimNickname || undefined);
+    state.claimStatus = `Claimed ${claimed.nickname ?? claimed.serial_number} (counter #${claimed.last_counter}).`;
+    state.claimNickname = "";
+    await handleRefreshCloudDevices();
+  } catch (err) {
+    state.cloudDevicesError =
+      err instanceof Error ? err.message : "Device claiming failed.";
+  } finally {
+    state.claimingDevice = false;
+    render();
+  }
+}
+
+function recordLocalAnalysisHistory(summary: LocalAnalysisSummary): void {
+  const sourceName = summary.source_path.split(/[\\/]/).pop() ?? summary.source_path;
+  const site = state.bodySites.find((s) => s.id === state.selectedBodySiteId)?.label ?? null;
+  const next: AnalysisHistoryPoint = {
+    id: summary.analysis_id,
+    timestamp_utc: new Date().toISOString(),
+    source_name: sourceName,
+    body_site_label: site,
+    scores: { ...summary.scores },
+  };
+  const filtered = state.analysisHistory.filter((p) => p.id !== next.id);
+  state.analysisHistory = [...filtered, next].slice(-60);
+  saveAnalysisHistory(state.analysisHistory);
+}
+
+async function handleExportCsv(): Promise<void> {
+  const rows: string[] = [
+    "timestamp_utc,source,body_site,pigmentation,redness,texture_pores,fluorescence,shine,hydration",
+  ];
+  for (const pt of state.analysisHistory) {
+    const s = pt.scores;
+    rows.push(
+      [
+        pt.timestamp_utc,
+        `"${pt.source_name.replaceAll('"', '""')}"`,
+        `"${(pt.body_site_label ?? "").replaceAll('"', '""')}"`,
+        s.pigmentation.toFixed(1),
+        s.redness.toFixed(1),
+        s.texture_pores.toFixed(1),
+        s.fluorescence.toFixed(1),
+        s.shine.toFixed(1),
+        s.hydration !== null ? s.hydration.toFixed(1) : "",
+      ].join(",")
+    );
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  try {
+    const saved = await exportAnalysisReport(`loupe-cosmetic-trends-${stamp}.csv`, rows.join("\n"));
+    state.exportStatus = `Exported CSV: ${saved}`;
+  } catch (err) {
+    state.exportStatus = err instanceof Error ? err.message : "CSV export failed.";
+  }
+  render();
+}
+
+async function handleExportHtmlReport(): Promise<void> {
+  const latest = state.localAnalysis;
+  const rowsHtml = state.analysisHistory
+    .slice()
+    .reverse()
+    .map(
+      (pt) => `
+      <tr>
+        <td>${escapeHtml(pt.timestamp_utc.slice(0, 19).replace("T", " "))}</td>
+        <td>${escapeHtml(pt.source_name)}</td>
+        <td>${pt.scores.pigmentation.toFixed(0)}</td>
+        <td>${pt.scores.redness.toFixed(0)}</td>
+        <td>${pt.scores.texture_pores.toFixed(0)}</td>
+        <td>${pt.scores.fluorescence.toFixed(0)}</td>
+        <td>${pt.scores.shine.toFixed(0)}</td>
+      </tr>`
+    )
+    .join("");
+  const htmlDoc = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Loupe Cosmetic Appearance Report</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 32px; color: #191918; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .sub { color: #666; font-size: 13px; margin-bottom: 24px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; font-size: 13px; }
+  th, td { border-bottom: 1px solid #ddd; padding: 8px 10px; text-align: left; }
+  .note { margin-top: 24px; font-size: 12px; color: #555; padding: 10px; border: 1px solid #ddd; border-radius: 6px; }
+</style>
+</head>
+<body>
+  <h1>Loupe Cosmetic Appearance Report</h1>
+  <div class="sub">Generated ${escapeHtml(new Date().toISOString())} · Strictly cosmetic appearance metrics</div>
+  ${
+    latest
+      ? `<p><strong>Latest scan:</strong> ${escapeHtml(latest.source_path)} (${latest.width}×${latest.height}, ${latest.frame_count} frames)</p>`
+      : ""
+  }
+  <table>
+    <thead>
+      <tr><th>Timestamp (UTC)</th><th>Source</th><th>Pigmentation</th><th>Redness</th><th>Texture &amp; Pores</th><th>Fluorescence</th><th>Shine</th></tr>
+    </thead>
+    <tbody>${rowsHtml || '<tr><td colspan="7">No local analysis entries recorded yet.</td></tr>'}</tbody>
+  </table>
+  <div class="note">Cosmetic appearance insights only — not a medical evaluation, diagnosis, or treatment recommendation.</div>
+</body>
+</html>`;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  try {
+    const saved = await exportAnalysisReport(`loupe-cosmetic-report-${stamp}.html`, htmlDoc);
+    state.exportStatus = `Exported printable HTML report: ${saved}`;
+  } catch (err) {
+    state.exportStatus = err instanceof Error ? err.message : "Report export failed.";
+  }
+  render();
 }
 
 async function hydrateCloudSession(): Promise<void> {
@@ -1307,8 +1544,18 @@ async function handleUploadLocalCapture(path: string): Promise<void> {
     await handleRefreshCloudCaptures();
     await handleViewCaptureResults(resp.capture.id);
   } catch (err) {
-    state.cloudCapturesError =
-      err instanceof Error ? err.message : "Upload failed.";
+    const msg = err instanceof Error ? err.message : "Upload failed.";
+    if (isTauriRuntime()) {
+      try {
+        await enqueueUpload(path, state.selectedBodySiteId || undefined);
+        state.uploadQueue = await listUploadQueue();
+        state.cloudCapturesError = `${msg} — queued for offline retry.`;
+      } catch {
+        state.cloudCapturesError = msg;
+      }
+    } else {
+      state.cloudCapturesError = msg;
+    }
   } finally {
     state.uploadingPath = null;
     render();
@@ -1901,6 +2148,19 @@ function renderDevicesView(): string {
           </div>
           <span class="tag ok">${state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} Live</span>
         </div>
+        ${
+          state.profile.authenticated && !state.profile.localOnlyMode
+            ? `
+          <div class="row" style="margin-top: 12px; flex-wrap: wrap;">
+            <input id="claim-nickname-input" type="text" placeholder="Optional nickname (e.g. Home Loupe)" value="${escapeHtml(state.claimNickname)}" style="flex: 1; min-width: 180px;" />
+            <button id="claim-connected-device-btn" class="btn primary compact" type="button" ${state.claimingDevice ? "disabled" : ""}>
+              ${state.claimingDevice ? "Claiming..." : "Claim Connected Loupe"}
+            </button>
+          </div>
+          ${state.claimStatus ? `<div class="alert ok" style="margin-top: 10px;">${escapeHtml(state.claimStatus)}</div>` : ""}
+        `
+            : `<p class="muted" style="margin-top: 10px;">Sign in on the <strong>Server</strong> tab to claim this instrument via live <code>LOUPE_AUTH_V1</code> challenge-response.</p>`
+        }
       </section>
     `
         : ""
@@ -1943,6 +2203,192 @@ function renderDevicesView(): string {
                 </div>
               `;
             })
+            .join("")}
+        </div>
+      `
+      }
+    </section>
+  `;
+}
+
+function renderTrendAndExportsCard(): string {
+  const seriesMeta: Array<{ key: keyof AnalysisHistoryPoint["scores"]; label: string; color: string }> = [
+    { key: "pigmentation", label: "Pigmentation", color: "#c26d3a" },
+    { key: "redness", label: "Redness", color: "#d14b4b" },
+    { key: "texture_pores", label: "Texture & Pores", color: "#3d7a80" },
+    { key: "fluorescence", label: "Fluorescence", color: "#6d59c9" },
+    { key: "shine", label: "Shine", color: "#b58b1f" },
+  ];
+
+  const nowMs = Date.now();
+  const cutoffMs =
+    state.trendRangeDays > 0 ? nowMs - state.trendRangeDays * 86_400_000 : 0;
+  const pts = state.analysisHistory
+    .filter((p) => {
+      const t = Date.parse(p.timestamp_utc);
+      return Number.isNaN(t) ? true : t >= cutoffMs;
+    })
+    .sort((a, b) => Date.parse(a.timestamp_utc) - Date.parse(b.timestamp_utc));
+
+  const w = 640;
+  const h = 180;
+  const padL = 34;
+  const padR = 14;
+  const padT = 14;
+  const padB = 26;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const gridLines = [0, 25, 50, 75, 100]
+    .map((val) => {
+      const y = padT + plotH - (val / 100) * plotH;
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.12" />
+        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${val}</text>
+      `;
+    })
+    .join("");
+
+  const polylines =
+    pts.length === 0
+      ? ""
+      : seriesMeta
+          .filter((s) => state.trendSeriesEnabled[s.key])
+          .map((s) => {
+            const coords = pts.map((pt, idx) => {
+              const x =
+                pts.length === 1
+                  ? padL + plotW / 2
+                  : padL + (idx / (pts.length - 1)) * plotW;
+              const v = Number(pt.scores[s.key] ?? 0);
+              const clamped = Math.max(0, Math.min(100, v));
+              const y = padT + plotH - (clamped / 100) * plotH;
+              return { x, y, v };
+            });
+            const d = coords
+              .map((c, idx) => `${idx === 0 ? "M" : "L"}${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+              .join(" ");
+            const dots = coords
+              .map(
+                (c) =>
+                  `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.2" fill="${s.color}" />`
+              )
+              .join("");
+            return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" />${dots}`;
+          })
+          .join("");
+
+  const ranges: Array<{ days: TrendRangeDays; label: string }> = [
+    { days: 30, label: "30d" },
+    { days: 60, label: "60d" },
+    { days: 90, label: "90d" },
+    { days: 0, label: "All" },
+  ];
+
+  return `
+    <section class="card" style="margin-bottom: 14px;">
+      <div class="item-header" style="margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
+        <div>
+          <h3>Longitudinal Appearance Trends</h3>
+          <div class="muted" style="font-size: 12px;">Cosmetic appearance scores (0–100) across local analyses</div>
+        </div>
+        <div class="row" style="flex-wrap: wrap;">
+          <div class="segmented" role="tablist" aria-label="Trend time range">
+            ${ranges
+              .map(
+                (r) =>
+                  `<button type="button" data-trend-range="${r.days}" class="${
+                    state.trendRangeDays === r.days ? "active" : ""
+                  }">${r.label}</button>`
+              )
+              .join("")}
+          </div>
+          <button id="export-csv-btn" class="btn secondary compact" type="button">Export CSV</button>
+          <button id="export-html-btn" class="btn secondary compact" type="button">Export Report</button>
+        </div>
+      </div>
+
+      ${state.exportStatus ? `<div class="alert ok" style="margin-bottom: 10px;">${escapeHtml(state.exportStatus)}</div>` : ""}
+
+      <div class="trend-chart-wrap">
+        ${
+          pts.length === 0
+            ? `<p class="muted" style="padding: 18px 0; text-align: center;">Run one or more local 12-frame analyses to populate cosmetic trend points.</p>`
+            : `<svg class="trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Cosmetic appearance score trends">
+                ${gridLines}
+                ${polylines}
+                <text x="${padL}" y="${h - 6}" font-size="10" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[0].timestamp_utc.slice(0, 10))}</text>
+                <text x="${w - padR}" y="${h - 6}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[pts.length - 1].timestamp_utc.slice(0, 10))}</text>
+              </svg>`
+        }
+      </div>
+
+      <div class="trend-legend">
+        ${seriesMeta
+          .map(
+            (s) => `
+          <label>
+            <input type="checkbox" data-trend-series="${s.key}" ${
+              state.trendSeriesEnabled[s.key] ? "checked" : ""
+            } />
+            <span class="trend-swatch" style="background: ${s.color};"></span>
+            <span>${escapeHtml(s.label)}</span>
+          </label>
+        `
+          )
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderUploadQueueCard(): string {
+  const pendingCount = state.uploadQueue.filter((i) => i.status !== "completed").length;
+  return `
+    <section class="card" style="margin-bottom: 14px;">
+      <div class="item-header" style="margin-bottom: 8px;">
+        <div>
+          <h3>Offline Upload Queue</h3>
+          <div class="muted" style="font-size: 12px;">Persistent retry queue with exponential backoff for queued <code>.loupe</code> archives</div>
+        </div>
+        <div class="row">
+          <span class="tag ${pendingCount > 0 ? "warn" : "ok"}">${pendingCount} pending</span>
+          <button id="sync-queue-btn" class="btn secondary compact" type="button" ${
+            state.uploadQueueBusy || !state.profile.authenticated || state.profile.localOnlyMode
+              ? "disabled"
+              : ""
+          }>${state.uploadQueueBusy ? "Syncing..." : "Sync Now"}</button>
+        </div>
+      </div>
+      ${state.uploadQueueError ? `<div class="alert err" style="margin-bottom: 8px;">${escapeHtml(state.uploadQueueError)}</div>` : ""}
+      ${
+        state.uploadQueue.length === 0
+          ? `<p class="muted">No archives queued. Failed uploads in desktop/mobile mode are added automatically.</p>`
+          : `
+        <div class="ledger">
+          ${state.uploadQueue
+            .map(
+              (item) => `
+            <div class="ledger-row">
+              <div class="item-header">
+                <div>
+                  <strong class="mono">${escapeHtml(item.local_path.split(/[\\/]/).pop() ?? item.local_path)}</strong>
+                  <div class="muted">Attempts: ${item.attempts}${item.last_error ? ` · ${escapeHtml(item.last_error)}` : ""}</div>
+                </div>
+                <div class="row">
+                  <span class="tag ${
+                    item.status === "completed"
+                      ? "ok"
+                      : item.status === "failed"
+                        ? "err"
+                        : "warn"
+                  }">${escapeHtml(item.status)}</span>
+                  <button class="btn secondary compact" type="button" data-remove-queue-item="${escapeHtml(item.id)}">Remove</button>
+                </div>
+              </div>
+            </div>
+          `
+            )
             .join("")}
         </div>
       `
@@ -2240,6 +2686,8 @@ function renderCapturesView(): string {
       }
     </section>
 
+    ${renderTrendAndExportsCard()}
+    ${renderUploadQueueCard()}
     ${
       canCloud
         ? `
@@ -2739,6 +3187,60 @@ function bindEvents(): void {
       const id = btn.dataset.unlinkCloudDevice;
       if (id) void handleUnlinkCloudDevice(id);
     });
+  });
+
+  document.querySelector("#claim-nickname-input")?.addEventListener("input", (ev) => {
+    state.claimNickname = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector("#claim-connected-device-btn")?.addEventListener("click", () => {
+    void handleClaimConnectedDevice();
+  });
+
+  document.querySelector("#sync-queue-btn")?.addEventListener("click", () => {
+    void handleProcessUploadQueue();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-remove-queue-item]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.removeQueueItem;
+      if (id) void handleRemoveQueueItem(id);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-enqueue-capture]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const path = btn.dataset.enqueueCapture;
+      if (path) void handleEnqueueUpload(path);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-trend-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const raw = Number(btn.dataset.trendRange);
+      if (raw === 0 || raw === 30 || raw === 60 || raw === 90) {
+        state.trendRangeDays = raw;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-trend-series]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const key = chk.dataset.trendSeries;
+      if (key) {
+        state.trendSeriesEnabled[key] = chk.checked;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#export-csv-btn")?.addEventListener("click", () => {
+    void handleExportCsv();
+  });
+
+  document.querySelector("#export-html-btn")?.addEventListener("click", () => {
+    void handleExportHtmlReport();
   });
 
   document.querySelector("#refresh-captures-btn")?.addEventListener("click", () => {

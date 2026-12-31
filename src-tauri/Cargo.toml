@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 hex = "0.4"
 loupe-client-core = { path = "../crates/loupe-client-core" }
 serde = { version = "1", features = ["derive"] }

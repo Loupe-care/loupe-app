@@ -2,10 +2,10 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use loupe_client_core::device::protocol::{
-    BurstHeader, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceTelemetry, EvtStatus, PacketHeader,
-    PacketType, RspBurstAck, RspHelloAck, BURST_HEADER_LEN, CFG_MASK_LIGHT_MODE,
-    CFG_MASK_PREVIEW_FPS, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PKT_HEADER_LEN,
-    WIRE_XPORT_WIFI,
+    BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceTelemetry, EvtStatus,
+    PacketHeader, PacketType, RspAuthSign, RspBurstAck, RspHelloAck, BURST_HEADER_LEN,
+    CFG_MASK_LIGHT_MODE, CFG_MASK_PREVIEW_FPS, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32,
+    PKT_FLAG_RAW_CFA, PKT_HEADER_LEN, WIRE_XPORT_WIFI,
 };
 use loupe_client_core::device::{DeviceSession, PreviewFrame, TransportKind};
 
@@ -110,6 +110,26 @@ fn lup2_and_lpb1_roundtrip() {
     let pf = PreviewFrame::new(42, PKT_FLAG_RAW_CFA, vec![0xFF, 0xD8, 0xFF, 0xD9]);
     assert!(pf.is_raw_cfa());
     assert!(!PreviewFrame::new(43, 0, vec![]).is_raw_cfa());
+
+    let auth_cmd = CmdAuthSign { nonce: [0xAB; 32] };
+    assert_eq!(CmdAuthSign::decode(&auth_cmd.encode()).unwrap(), auth_cmd);
+    assert!(CmdAuthSign::decode(&[0u8; 31]).is_err());
+
+    let auth_rsp = RspAuthSign {
+        counter: 42,
+        sig: vec![0xCD; 64],
+        device_cert_json: r#"{"serial":"LOUPE-TEST-0001","version":1}"#.into(),
+    };
+    let encoded_rsp = auth_rsp.encode().unwrap();
+    assert_eq!(RspAuthSign::decode(&encoded_rsp).unwrap(), auth_rsp);
+    assert_eq!(
+        PacketType::from_u8(PacketType::CmdAuthSign as u8).unwrap(),
+        PacketType::CmdAuthSign
+    );
+    assert_eq!(
+        PacketType::from_u8(PacketType::RspAuthSign as u8).unwrap(),
+        PacketType::RspAuthSign
+    );
 }
 
 #[tokio::test]

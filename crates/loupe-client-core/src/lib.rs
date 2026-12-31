@@ -14,6 +14,7 @@ pub mod demosaic;
 pub mod device;
 pub mod error;
 pub mod lcal;
+pub mod sync_queue;
 pub mod vision;
 
 pub use archive::{
@@ -36,15 +37,16 @@ pub use demosaic::{
     DemosaicContext, DemosaicedImage, GammaMode, PixelLayout, DEFAULT_IR_SUBTRACT_WEIGHT,
 };
 pub use device::{
-    BurstDump, BurstHeader, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceEvent, DeviceSession,
-    DeviceSessionState, DeviceTelemetry, DeviceTransport, EvtStatus, PacketHeader, PacketType,
-    PreviewFrame, RspBurstAck, RspHelloAck, TransportKind, CFG_MASK_PREVIEW_RES,
-    DEFAULT_WIFI_ADDR, LOUPE_PROTO_VERSION, LOUPE_USB_PID, LOUPE_USB_VENDOR_IF, LOUPE_USB_VID,
-    PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272,
-    PREVIEW_RES_FULL_1120,
+    BurstDump, BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceEvent,
+    DeviceSession, DeviceSessionState, DeviceTelemetry, DeviceTransport, EvtStatus, PacketHeader,
+    PacketType, PreviewFrame, RspAuthSign, RspBurstAck, RspHelloAck, TransportKind,
+    CFG_MASK_PREVIEW_RES, DEFAULT_WIFI_ADDR, LOUPE_PROTO_VERSION, LOUPE_USB_PID,
+    LOUPE_USB_VENDOR_IF, LOUPE_USB_VID, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO,
+    PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
 };
 pub use error::LoupeError;
 pub use lcal::{
     parse_lcal, sample_lcal_blob, LcalBlob, LcalHeader, LcalIntrinsics, LcalRadiometricBlock,
     LscMeshGroup, LCAL_MAGIC, LCAL_VERSION,
 };
+pub use sync_queue::{now_unix_secs, QueuedUpload, UploadQueue, UploadStatus};

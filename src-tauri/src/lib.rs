@@ -5,17 +5,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use loupe_client_core::analysis::{
     analyze_local_capture as core_analyze_local, compare_captures_longitudinal, CosmeticScores,
     MetricDelta,
 };
 use loupe_client_core::vision::{AlignmentEstimate, GuidanceTracker, ReferenceFingerprint};
 use loupe_client_core::{
-    current_utc_rfc3339, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
-    CaptureUploadResponse, DemosaicConfig, DemosaicContext, DevSigningBundle, DeviceConfig,
-    DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive, LoupeServerClient, PixelLayout,
-    PreviewFrame, RspHelloAck, ServerCapabilities, UserSummary, VerificationReport,
-    DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
+    current_utc_rfc3339, now_unix_secs, BodySiteSummary, CaptureResultsResponse, CaptureSummary,
+    CaptureUploadResponse, DemosaicConfig, DemosaicContext, DevSigningBundle, DeviceCert,
+    DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession, DeviceSummary, LoupeArchive,
+    LoupeServerClient, PixelLayout, PreviewFrame, QueuedUpload, RspHelloAck, ServerCapabilities,
+    UploadQueue, UserSummary, VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL,
+    DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -250,6 +253,8 @@ pub struct AppPaths {
     pub captures_dir: PathBuf,
     pub dev_identity_dir: PathBuf,
     pub session_path: PathBuf,
+    pub upload_queue_path: PathBuf,
+    pub exports_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -258,6 +263,8 @@ impl AppPaths {
             captures_dir: root.join("captures"),
             dev_identity_dir: root.join("dev-identity"),
             session_path: root.join("session.json"),
+            upload_queue_path: root.join("upload_queue.json"),
+            exports_dir: root.join("exports"),
             data_dir: root,
         }
     }
@@ -1196,14 +1203,181 @@ async fn get_result_artifact(
     Ok(Response::new(bytes))
 }
 
+/// Managed persistent offline-first `.loupe` upload queue with exponential backoff.
+pub struct UploadQueueManager {
+    queue: Mutex<UploadQueue>,
+}
+
+impl UploadQueueManager {
+    pub fn load_from_path(path: PathBuf) -> Self {
+        Self {
+            queue: Mutex::new(UploadQueue::load(path)),
+        }
+    }
+}
+
+#[tauri::command]
+async fn enqueue_upload(
+    local_path: String,
+    body_site_id: Option<String>,
+    queue_mgr: State<'_, UploadQueueManager>,
+) -> Result<QueuedUpload, String> {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty() {
+        return Err("local_path cannot be empty".into());
+    }
+    let mut guard = queue_mgr.queue.lock().await;
+    guard
+        .enqueue(trimmed.to_string(), body_site_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_upload_queue(
+    queue_mgr: State<'_, UploadQueueManager>,
+) -> Result<Vec<QueuedUpload>, String> {
+    let guard = queue_mgr.queue.lock().await;
+    Ok(guard.list().to_vec())
+}
+
+#[tauri::command]
+async fn remove_upload_queue_item(
+    id: String,
+    queue_mgr: State<'_, UploadQueueManager>,
+) -> Result<Vec<QueuedUpload>, String> {
+    let mut guard = queue_mgr.queue.lock().await;
+    guard.remove(id.trim()).map_err(|e| e.to_string())?;
+    Ok(guard.list().to_vec())
+}
+
+#[tauri::command]
+async fn process_upload_queue(
+    queue_mgr: State<'_, UploadQueueManager>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<Vec<QueuedUpload>, String> {
+    let client = cloud.authed_client().await?;
+    let due = {
+        let guard = queue_mgr.queue.lock().await;
+        guard.due_items(now_unix_secs())
+    };
+    for item in due {
+        {
+            let mut guard = queue_mgr.queue.lock().await;
+            let _ = guard.mark_uploading(&item.id);
+        }
+        let upload_res = match fs::read(&item.local_path) {
+            Ok(bytes) => {
+                let filename = Path::new(&item.local_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("capture.loupe");
+                client
+                    .upload_capture(filename, bytes, item.body_site_id.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Err(e) => Err(format!("failed to read local archive: {e}")),
+        };
+        let mut guard = queue_mgr.queue.lock().await;
+        match upload_res {
+            Ok(_) => {
+                let _ = guard.mark_completed(&item.id);
+            }
+            Err(err) => {
+                let _ = guard.mark_failed(&item.id, err, now_unix_secs());
+            }
+        }
+    }
+    let guard = queue_mgr.queue.lock().await;
+    Ok(guard.list().to_vec())
+}
+
+#[tauri::command]
+async fn claim_connected_device(
+    nickname: Option<String>,
+    device_mgr: State<'_, DeviceManager>,
+    cloud: State<'_, CloudSessionManager>,
+) -> Result<DeviceSummary, String> {
+    let client = cloud.authed_client().await?;
+    let challenge = client
+        .request_device_challenge()
+        .await
+        .map_err(|e| e.to_string())?;
+    let nonce_vec = BASE64_STANDARD
+        .decode(challenge.nonce_b64.trim())
+        .map_err(|e| format!("invalid server challenge nonce base64: {e}"))?;
+    if nonce_vec.len() != 32 {
+        return Err(format!(
+            "expected 32-byte server nonce, got {}",
+            nonce_vec.len()
+        ));
+    }
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(&nonce_vec);
+
+    let (rsp, fw_ver) = {
+        let guard = device_mgr.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| "no Loupe device connected".to_string())?;
+        let fw = Some(session.info().fw_ver.clone());
+        let signed = session.sign_auth_challenge(nonce).await?;
+        (signed, fw)
+    };
+
+    let device_cert: DeviceCert = serde_json::from_str(&rsp.device_cert_json)
+        .map_err(|e| format!("invalid device certificate JSON from hardware: {e}"))?;
+    let req = DeviceClaimRequest {
+        challenge_id: challenge.challenge_id,
+        device_cert,
+        counter: rsp.counter,
+        sig_b64: BASE64_STANDARD.encode(&rsp.sig),
+        nickname: nickname.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }),
+        firmware_version: fw_ver.filter(|s| !s.is_empty()),
+    };
+    client.claim_device(&req).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_analysis_report(
+    filename: String,
+    content: String,
+    paths: State<'_, AppPaths>,
+) -> Result<String, String> {
+    let base = Path::new(filename.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid export filename".to_string())?;
+    let lower = base.to_ascii_lowercase();
+    if !(lower.ends_with(".csv") || lower.ends_with(".html") || lower.ends_with(".json")) {
+        return Err("export filename must end with .csv, .html, or .json".into());
+    }
+    fs::create_dir_all(&paths.exports_dir)
+        .map_err(|e| format!("failed to create exports directory: {e}"))?;
+    let out_path = paths.exports_dir.join(base);
+    fs::write(&out_path, content.as_bytes())
+        .map_err(|e| format!("failed to write export report: {e}"))?;
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let paths = AppPaths::from_root(resolve_app_data_root(app.handle()));
             let cloud = CloudSessionManager::load_from_path(paths.session_path.clone());
+            let upload_queue =
+                UploadQueueManager::load_from_path(paths.upload_queue_path.clone());
             app.manage(paths);
             app.manage(cloud);
+            app.manage(upload_queue);
             Ok(())
         })
         .manage(DeviceManager::default())
@@ -1238,7 +1412,13 @@ pub fn run() {
             upload_capture_file,
             list_cloud_captures,
             get_capture_results,
-            get_result_artifact
+            get_result_artifact,
+            enqueue_upload,
+            list_upload_queue,
+            remove_upload_queue_item,
+            process_upload_queue,
+            claim_connected_device,
+            export_analysis_report
         ])
         .run(tauri::generate_context!())
         .expect("error while running Loupe Tauri application");

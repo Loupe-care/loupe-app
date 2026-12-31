@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 pub use protocol::{
-    BurstHeader, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceTelemetry, EvtStatus, PacketHeader,
-    PacketType, RspBurstAck, RspHelloAck, BURST_HEADER_LEN, CFG_MASK_EXPOSURE_US,
-    CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE, CFG_MASK_PREVIEW_ENABLED,
-    CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES, EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION,
-    PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272,
-    PREVIEW_RES_FULL_1120,
+    BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceTelemetry, EvtStatus,
+    PacketHeader, PacketType, RspAuthSign, RspBurstAck, RspHelloAck, BURST_HEADER_LEN,
+    CFG_MASK_EXPOSURE_US, CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE,
+    CFG_MASK_PREVIEW_ENABLED, CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES,
+    EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA,
+    PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
 };
 pub use transport::{DeviceTransport, TransportKind};
 pub use usb::{LOUPE_USB_PID, LOUPE_USB_VENDOR_IF, LOUPE_USB_VID};
@@ -81,6 +81,10 @@ enum SessionCmd {
     CaptureBurst {
         req: CmdCaptureBurst,
         reply: oneshot::Sender<Result<BurstDump, String>>,
+    },
+    AuthSign {
+        nonce: [u8; 32],
+        reply: oneshot::Sender<Result<RspAuthSign, String>>,
     },
     Disconnect,
 }
@@ -198,6 +202,21 @@ impl DeviceSession {
             .map_err(|_| "device session dropped reply".to_string())?
     }
 
+    pub async fn sign_auth_challenge(&self, nonce: [u8; 32]) -> Result<RspAuthSign, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::AuthSign {
+                nonce,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "device session closed".to_string())?;
+        tokio::time::timeout(Duration::from_secs(10), reply_rx)
+            .await
+            .map_err(|_| "device auth challenge signing timed out".to_string())?
+            .map_err(|_| "device session dropped reply".to_string())?
+    }
+
     pub async fn disconnect(&self) {
         let _ = self.cmd_tx.send(SessionCmd::Disconnect).await;
     }
@@ -229,6 +248,7 @@ async fn run_session_loop(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_cfg: Option<oneshot::Sender<Result<DeviceConfig, String>>> = None;
     let mut pending_burst: Option<oneshot::Sender<Result<BurstDump, String>>> = None;
+    let mut pending_auth: Option<oneshot::Sender<Result<RspAuthSign, String>>> = None;
 
     loop {
         tokio::select! {
@@ -262,6 +282,14 @@ async fn run_session_loop(
                         }
                         pending_burst = Some(reply);
                     }
+                    SessionCmd::AuthSign { nonce, reply } => {
+                        let raw = CmdAuthSign { nonce }.encode();
+                        if let Err(e) = writer.send_packet(PacketType::CmdAuthSign, seq, &raw, true).await {
+                            let _ = reply.send(Err(e.to_string()));
+                            break;
+                        }
+                        pending_auth = Some(reply);
+                    }
                     SessionCmd::Disconnect => {
                         let _ = writer.send_packet(PacketType::CmdBye, seq, &[], false).await;
                         break;
@@ -291,6 +319,12 @@ async fn run_session_loop(
                             if let Some(reply) = pending_cfg.take() {
                                 let _ = reply.send(Ok(cfg));
                             }
+                        }
+                    }
+                    PacketType::RspAuthSign => {
+                        let parsed = RspAuthSign::decode(&payload).map_err(|e| e.to_string());
+                        if let Some(reply) = pending_auth.take() {
+                            let _ = reply.send(parsed);
                         }
                     }
                     PacketType::DataPreviewMjpeg => {
@@ -350,6 +384,9 @@ async fn run_session_loop(
         let _ = reply.send(Err("disconnected".into()));
     }
     if let Some(reply) = pending_burst.take() {
+        let _ = reply.send(Err("disconnected".into()));
+    }
+    if let Some(reply) = pending_auth.take() {
         let _ = reply.send(Err("disconnected".into()));
     }
     let _ = event_tx

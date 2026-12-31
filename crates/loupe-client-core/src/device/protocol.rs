@@ -51,6 +51,8 @@ pub enum PacketType {
     RspConfig = 0x11,
     CmdGetConfig = 0x12,
     CmdCaptureBurst = 0x20,
+    CmdAuthSign = 0x24,
+    RspAuthSign = 0x25,
     DataPreviewMjpeg = 0x30,
     DataBurstDump = 0x31,
     RspBurstAck = 0x32,
@@ -69,6 +71,8 @@ impl PacketType {
             0x11 => Ok(Self::RspConfig),
             0x12 => Ok(Self::CmdGetConfig),
             0x20 => Ok(Self::CmdCaptureBurst),
+            0x24 => Ok(Self::CmdAuthSign),
+            0x25 => Ok(Self::RspAuthSign),
             0x30 => Ok(Self::DataPreviewMjpeg),
             0x31 => Ok(Self::DataBurstDump),
             0x32 => Ok(Self::RspBurstAck),
@@ -502,6 +506,86 @@ impl BurstHeader {
             return true;
         }
         crc32fast::hash(payload) == self.crc32
+    }
+}
+
+/// `CMD_AUTH_SIGN` (`0x24`): 32-byte server challenge nonce for `LOUPE_AUTH_V1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmdAuthSign {
+    pub nonce: [u8; 32],
+}
+
+impl CmdAuthSign {
+    pub fn encode(&self) -> [u8; 32] {
+        self.nonce
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() != 32 {
+            return Err(LoupeError::Protocol(format!(
+                "CMD_AUTH_SIGN expects 32-byte nonce, got {}",
+                bytes.len()
+            )));
+        }
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(bytes);
+        Ok(Self { nonce })
+    }
+}
+
+/// `RSP_AUTH_SIGN` (`0x25`): `[counter: u64 LE][sig_rs: 64B][cert_len: u16 LE][cert_json: UTF-8]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RspAuthSign {
+    pub counter: u64,
+    pub sig: Vec<u8>,
+    pub device_cert_json: String,
+}
+
+impl RspAuthSign {
+    pub const MIN_LEN: usize = 8 + 64 + 2;
+
+    pub fn encode(&self) -> Result<Vec<u8>, LoupeError> {
+        if self.sig.len() != 64 {
+            return Err(LoupeError::Protocol(format!(
+                "RSP_AUTH_SIGN signature must be 64 bytes (r||s), got {}",
+                self.sig.len()
+            )));
+        }
+        let cert_bytes = self.device_cert_json.as_bytes();
+        let cert_len = u16::try_from(cert_bytes.len()).map_err(|_| {
+            LoupeError::Protocol("RSP_AUTH_SIGN device_cert_json exceeds 65535 bytes".into())
+        })?;
+        let mut out = Vec::with_capacity(Self::MIN_LEN + cert_bytes.len());
+        out.extend_from_slice(&self.counter.to_le_bytes());
+        out.extend_from_slice(&self.sig);
+        out.extend_from_slice(&cert_len.to_le_bytes());
+        out.extend_from_slice(cert_bytes);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::MIN_LEN {
+            return Err(LoupeError::Protocol("RSP_AUTH_SIGN payload too short".into()));
+        }
+        let counter = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let sig = bytes[8..72].to_vec();
+        let cert_len = u16::from_le_bytes([bytes[72], bytes[73]]) as usize;
+        if bytes.len() < Self::MIN_LEN + cert_len {
+            return Err(LoupeError::Protocol(
+                "RSP_AUTH_SIGN truncated device_cert_json".into(),
+            ));
+        }
+        let device_cert_json =
+            String::from_utf8(bytes[Self::MIN_LEN..Self::MIN_LEN + cert_len].to_vec()).map_err(
+                |e| LoupeError::Protocol(format!("RSP_AUTH_SIGN invalid UTF-8 cert JSON: {e}")),
+            )?;
+        Ok(Self {
+            counter,
+            sig,
+            device_cert_json,
+        })
     }
 }
 

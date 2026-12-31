@@ -347,3 +347,26 @@ export interface LongitudinalComparisonView {
   height: number;
   deltas: MetricDelta[];
 }
+
+export type UploadStatus = "pending" | "uploading" | "failed" | "completed";
+
+export interface QueuedUpload {
+  id: string;
+  local_path: string;
+  body_site_id: string | null;
+  status: UploadStatus;
+  attempts: number;
+  last_error: string | null;
+  created_at_utc: string;
+  next_retry_after_unix: number;
+}
+
+export type TrendRangeDays = 30 | 60 | 90 | 0;
+
+export interface AnalysisHistoryPoint {
+  id: string;
+  timestamp_utc: string;
+  source_name: string;
+  body_site_label: string | null;
+  scores: CosmeticScores;
+}
