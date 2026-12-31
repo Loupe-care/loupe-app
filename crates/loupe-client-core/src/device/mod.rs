@@ -136,9 +136,12 @@ impl DeviceSession {
             .await;
 
         let hello = CmdHello::current_os().encode();
-        transport
-            .send_packet(PacketType::CmdHello, 1, &hello, true)
-            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.send_packet(PacketType::CmdHello, 1, &hello, true),
+        )
+        .await
+        .map_err(|_| crate::error::LoupeError::Transport("CMD_HELLO write timeout".into()))??;
 
         let ack = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -249,6 +252,7 @@ async fn run_session_loop(
     let mut pending_cfg: Option<oneshot::Sender<Result<DeviceConfig, String>>> = None;
     let mut pending_burst: Option<oneshot::Sender<Result<BurstDump, String>>> = None;
     let mut pending_auth: Option<oneshot::Sender<Result<RspAuthSign, String>>> = None;
+    let mut missed_pings: u8 = 0;
 
     loop {
         tokio::select! {
@@ -257,9 +261,28 @@ async fn run_session_loop(
                     continue;
                 }
                 seq = seq.wrapping_add(1);
-                if let Err(e) = writer.send_packet(PacketType::CmdPing, seq, &[], false).await {
-                    let _ = event_tx.send(DeviceEvent::Error(e.to_string())).await;
-                    break;
+                match tokio::time::timeout(
+                    Duration::from_millis(2000),
+                    writer.send_packet(PacketType::CmdPing, seq, &[], false),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        missed_pings = 0;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = event_tx.send(DeviceEvent::Error(e.to_string())).await;
+                        break;
+                    }
+                    Err(_) => {
+                        missed_pings = missed_pings.saturating_add(1);
+                        if missed_pings >= 2 {
+                            let _ = event_tx
+                                .send(DeviceEvent::Error("USB ping write timed out".into()))
+                                .await;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -291,7 +314,11 @@ async fn run_session_loop(
                         pending_auth = Some(reply);
                     }
                     SessionCmd::Disconnect => {
-                        let _ = writer.send_packet(PacketType::CmdBye, seq, &[], false).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(300),
+                            writer.send_packet(PacketType::CmdBye, seq, &[], false),
+                        )
+                        .await;
                         break;
                     }
                 }

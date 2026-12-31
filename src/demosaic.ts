@@ -266,27 +266,66 @@ export class StrategyBDemosaicRenderer {
       return;
     }
 
-    const blob = new Blob([frame.payload], { type: "image/jpeg" });
-    const bitmap = await createImageBitmap(blob, {
-      colorSpaceConversion: "none",
-      premultiplyAlpha: "none",
-    });
+    const copy = new Uint8Array(frame.payload.byteLength);
+    copy.set(frame.payload);
+    const blob = new Blob([copy], { type: "image/jpeg" });
+
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(blob, {
+          colorSpaceConversion: "none",
+          premultiplyAlpha: "none",
+        });
+        try {
+          this.renderBitmap(bitmap, frame.isRawCfa);
+          return;
+        } finally {
+          bitmap.close();
+        }
+      } catch {
+        try {
+          const bitmap = await createImageBitmap(blob);
+          try {
+            this.renderBitmap(bitmap, frame.isRawCfa);
+            return;
+          } finally {
+            bitmap.close();
+          }
+        } catch {
+          // Fall through to HTMLImageElement decode for WebKit compatibility
+        }
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
     try {
-      this.renderBitmap(bitmap, frame.isRawCfa);
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      this.renderImageSource(img, img.naturalWidth, img.naturalHeight, frame.isRawCfa);
     } finally {
-      bitmap.close();
+      URL.revokeObjectURL(url);
     }
   }
 
   public renderBitmap(bitmap: ImageBitmap, isRawCfa: boolean): void {
-    if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
-      this.canvas.width = bitmap.width;
-      this.canvas.height = bitmap.height;
+    this.renderImageSource(bitmap, bitmap.width, bitmap.height, isRawCfa);
+  }
+
+  private renderImageSource(
+    source: TexImageSource & CanvasImageSource,
+    width: number,
+    height: number,
+    isRawCfa: boolean
+  ): void {
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
     }
 
     if (this.gl && this.texture && this.vao && this.rawProgram && this.passProgram) {
       const gl = this.gl;
-      gl.viewport(0, 0, bitmap.width, bitmap.height);
+      gl.viewport(0, 0, width, height);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texture);
       gl.texImage2D(
@@ -295,7 +334,7 @@ export class StrategyBDemosaicRenderer {
         gl.RGBA,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        bitmap
+        source
       );
 
       if (isRawCfa) {
@@ -305,8 +344,8 @@ export class StrategyBDemosaicRenderer {
         gl.uniform1i(gl.getUniformLocation(this.rawProgram, "u_tex"), 0);
         gl.uniform2i(
           gl.getUniformLocation(this.rawProgram, "u_size"),
-          bitmap.width,
-          bitmap.height
+          width,
+          height
         );
         gl.uniform2i(
           gl.getUniformLocation(this.rawProgram, "u_origin"),
@@ -334,7 +373,7 @@ export class StrategyBDemosaicRenderer {
     }
 
     if (this.ctx2d) {
-      this.ctx2d.drawImage(bitmap, 0, 0);
+      this.ctx2d.drawImage(source, 0, 0);
     }
   }
 

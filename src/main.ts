@@ -423,6 +423,7 @@ function formatStatusEvent(st: DeviceStatusEvent): {
 }
 
 function mountRendererIfNeeded(): void {
+  frameBusy = false;
   const canvas = document.querySelector<HTMLCanvasElement>("#preview-canvas");
   if (!canvas) {
     renderer?.dispose();
@@ -750,11 +751,6 @@ async function handleConnectDevice(): Promise<void> {
 }
 
 async function handleDisconnectDevice(): Promise<void> {
-  try {
-    await disconnectDevice();
-  } catch {
-    // Ignore close errors during cleanup
-  }
   if (unlistenDeviceEvents) {
     unlistenDeviceEvents();
     unlistenDeviceEvents = null;
@@ -765,9 +761,20 @@ async function handleDisconnectDevice(): Promise<void> {
   state.scan.skinSealUserTouched = false;
   state.scan.telemetry = null;
   state.scan.fps = 0;
+  state.scan.hasFrame = false;
   state.scan.statusKind = "warn";
   state.scan.statusNote = "Disconnected cleanly (CMD_BYE).";
+  frameBusy = false;
   render();
+
+  try {
+    await Promise.race([
+      disconnectDevice(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+    ]);
+  } catch {
+    // Ignore close errors during cleanup
+  }
 }
 
 async function pushDeviceConfig(mask: number, partial: Partial<DeviceConfig>): Promise<void> {

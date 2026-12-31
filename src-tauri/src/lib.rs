@@ -54,12 +54,16 @@ fn encode_lpfr_packet(
 /// Managed handle to the active USB-C or Wi-Fi SoftAP `DeviceSession`.
 pub struct DeviceManager {
     session: Arc<Mutex<Option<DeviceSession>>>,
+    preview_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    event_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
 }
 
 impl Default for DeviceManager {
     fn default() -> Self {
         Self {
             session: Arc::new(Mutex::new(None)),
+            preview_task: Arc::new(Mutex::new(None)),
+            event_task: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -484,9 +488,15 @@ async fn connect_device(
     state: State<'_, DeviceManager>,
     guidance: State<'_, GuidanceManager>,
 ) -> Result<RspHelloAck, String> {
-    // Close any previous session cleanly
+    // Close any previous session and forwarding tasks cleanly
+    if let Some(h) = state.preview_task.lock().await.take() {
+        h.abort();
+    }
+    if let Some(h) = state.event_task.lock().await.take() {
+        h.abort();
+    }
     if let Some(prev) = state.session.lock().await.take() {
-        prev.disconnect().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), prev.disconnect()).await;
     }
 
     let (preview_tx, mut preview_rx) = mpsc::channel::<PreviewFrame>(4);
@@ -524,10 +534,12 @@ async fn connect_device(
     let guide_busy = Arc::new(AtomicBool::new(false));
     let mut last_guide_at = Instant::now() - Duration::from_secs(1);
 
-    // Forward preview frames as binary LPFR packets over Tauri Channel
-    tauri::async_runtime::spawn(async move {
+    // Forward preview frames as binary LPFR packets over Tauri Channel,
+    // paced to <= 30 fps so 83 fps USB-C frames never flood WebView's IPC fetch queue.
+    let mut last_ipc_sent = Instant::now() - Duration::from_secs(1);
+    let preview_handle = tauri::async_runtime::spawn(async move {
         while let Some(frame) = preview_rx.recv().await {
-            // Optional throttled (~10 Hz) non-blocking guidance matching — never stalls 80 fps preview
+            // Optional throttled (~10 Hz) non-blocking guidance matching — never stalls preview
             if guide_enabled.load(Ordering::Relaxed)
                 && last_guide_at.elapsed() >= Duration::from_millis(100)
                 && !guide_busy.swap(true, Ordering::AcqRel)
@@ -552,6 +564,18 @@ async fn connect_device(
                     busy.store(false, Ordering::Release);
                 });
             }
+
+            // Pace IPC delivery: 60 fps (~16 ms) for small RGB frames (<= 64 KB),
+            // 30 fps (~33 ms) for large full-res raw-CFA frames so WebKit never backs up.
+            let min_interval = if frame.jpeg.len() <= 65_536 {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            };
+            if last_ipc_sent.elapsed() < min_interval {
+                continue;
+            }
+            last_ipc_sent = Instant::now();
 
             let pkt = if cpu_demosaic && frame.is_raw_cfa() {
                 let ctx = Arc::clone(&demosaic_ctx);
@@ -584,9 +608,10 @@ async fn connect_device(
             }
         }
     });
+    *state.preview_task.lock().await = Some(preview_handle);
 
     // Forward state, telemetry, and burst events to the frontend
-    tauri::async_runtime::spawn(async move {
+    let event_handle = tauri::async_runtime::spawn(async move {
         while let Some(evt) = event_rx.recv().await {
             match evt {
                 DeviceEvent::StateChanged(s) => {
@@ -627,6 +652,7 @@ async fn connect_device(
             }
         }
     });
+    *state.event_task.lock().await = Some(event_handle);
 
     Ok(info)
 }
@@ -634,8 +660,14 @@ async fn connect_device(
 /// Gracefully disconnect the active Loupe device session (`CMD_BYE`).
 #[tauri::command]
 async fn disconnect_device(state: State<'_, DeviceManager>) -> Result<(), String> {
+    if let Some(h) = state.preview_task.lock().await.take() {
+        h.abort();
+    }
+    if let Some(h) = state.event_task.lock().await.take() {
+        h.abort();
+    }
     if let Some(session) = state.session.lock().await.take() {
-        session.disconnect().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), session.disconnect()).await;
     }
     Ok(())
 }

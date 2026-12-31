@@ -32,11 +32,23 @@ import {
 
 const LPFR_HEADER_LEN = 12;
 
-export function parseLpfrFrame(buf: ArrayBuffer): PreviewFramePacket {
-  if (buf.byteLength < LPFR_HEADER_LEN) {
-    throw new Error(`LPFR frame too short: ${buf.byteLength} bytes`);
+export function parseLpfrFrame(
+  raw: ArrayBuffer | Uint8Array | number[]
+): PreviewFramePacket {
+  let bytes: Uint8Array<ArrayBuffer>;
+  if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw);
+  } else if (raw instanceof Uint8Array) {
+    bytes = new Uint8Array(raw.byteLength);
+    bytes.set(raw);
+  } else if (Array.isArray(raw)) {
+    bytes = new Uint8Array(raw);
+  } else {
+    throw new Error(`Unexpected LPFR payload type: ${typeof raw}`);
   }
-  const bytes = new Uint8Array(buf);
+  if (bytes.byteLength < LPFR_HEADER_LEN) {
+    throw new Error(`LPFR frame too short: ${bytes.byteLength} bytes`);
+  }
   if (
     bytes[0] !== 0x4c || // 'L'
     bytes[1] !== 0x50 || // 'P'
@@ -45,7 +57,7 @@ export function parseLpfrFrame(buf: ArrayBuffer): PreviewFramePacket {
   ) {
     throw new Error("Invalid LPFR magic header");
   }
-  const view = new DataView(buf);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const seq = view.getUint16(4, true);
   const flags = view.getUint8(6);
   const enc = view.getUint8(7);
@@ -131,9 +143,13 @@ export async function connectDevice(
       "Direct USB-C / Wi-Fi device streaming requires the Tauri desktop/mobile runtime."
     );
   }
-  const previewChannel = new Channel<ArrayBuffer>();
+  const previewChannel = new Channel<ArrayBuffer | Uint8Array | number[]>();
   previewChannel.onmessage = (buf) => {
-    onPreviewFrame(parseLpfrFrame(buf));
+    try {
+      onPreviewFrame(parseLpfrFrame(buf));
+    } catch (err) {
+      console.error("[loupe-app] Failed to parse LPFR frame:", err);
+    }
   };
   return invoke<DeviceHelloAck>("connect_device", {
     mode,
