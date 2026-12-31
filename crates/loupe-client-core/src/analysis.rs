@@ -136,11 +136,11 @@ impl LinearFrame {
         let mut ir = vec![0.0f32; n];
 
         if full_w >= 4 && full_h >= 4 {
-            // VD16GZ 4×4 RGB-IR cell:
-            //   Row 0: G  R  G  B
-            //   Row 1: IR G  IR G
-            //   Row 2: G  B  G  R
-            //   Row 3: IR G  IR G
+            // VD16GZ 4×4 RGB-IR cell (DS14163 Fig. 22, live-verified on STM32N6570-DK):
+            //   Row 0: G   IR  G   IR
+            //   Row 1: B   G   R   G
+            //   Row 2: G   IR  G   IR
+            //   Row 3: R   G   B   G
             for by in 0..bh {
                 let y0 = by * 4;
                 for bx in 0..bw {
@@ -149,10 +149,10 @@ impl LinearFrame {
                         unpacked[(y0 + dy) * full_w + (x0 + dx)] as f32
                     };
                     let idx = by * bw + bx;
-                    r[idx] = 0.5 * (p(1, 0) + p(3, 2));
-                    b[idx] = 0.5 * (p(3, 0) + p(1, 2));
+                    r[idx] = 0.5 * (p(2, 1) + p(0, 3));
+                    b[idx] = 0.5 * (p(0, 1) + p(2, 3));
                     g[idx] = (p(0, 0) + p(2, 0) + p(1, 1) + p(3, 1) + p(0, 2) + p(2, 2) + p(1, 3) + p(3, 3)) * 0.125;
-                    ir[idx] = 0.25 * (p(0, 1) + p(2, 1) + p(0, 3) + p(2, 3));
+                    ir[idx] = 0.25 * (p(1, 0) + p(3, 0) + p(1, 2) + p(3, 2));
                 }
             }
             Ok(Self { w: bw, h: bh, r, g, b, ir })
@@ -872,18 +872,24 @@ pub struct CaptureFrameGallery {
 
 fn render_linear_frame_to_png(frame: &LinearFrame, is_nir: bool) -> Result<Vec<u8>, LoupeError> {
     let n = frame.w * frame.h;
+    // Estimate VD16GZ 10-bit optical black pedestal (~64 DN) from low percentile of IR/G
+    let mut bl_sample: Vec<f32> = frame.ir.iter().step_by(11).copied().collect();
+    bl_sample.sort_by(|a, b| a.total_cmp(b));
+    let p02 = bl_sample.get(bl_sample.len() / 50).copied().unwrap_or(0.0);
+    let blc = if p02 >= 56.0 { p02.min(66.0) } else { 0.0 };
+
     let mut vals = Vec::with_capacity(n * 3);
     for i in 0..n {
+        let ir_lin = (frame.ir[i] - blc).max(0.0);
         if is_nir {
-            let v = frame.ir[i].max(0.0);
-            vals.push(v);
-            vals.push(v);
-            vals.push(v);
+            vals.push(ir_lin);
+            vals.push(ir_lin);
+            vals.push(ir_lin);
         } else {
-            let ir_sub = frame.ir[i] * 0.375;
-            vals.push((frame.r[i] - ir_sub).max(0.0));
-            vals.push((frame.g[i] - ir_sub).max(0.0));
-            vals.push((frame.b[i] - ir_sub).max(0.0));
+            let ir_sub = ir_lin * 0.375;
+            vals.push(((frame.r[i] - blc).max(0.0) - ir_sub).max(0.0));
+            vals.push(((frame.g[i] - blc).max(0.0) - ir_sub).max(0.0));
+            vals.push(((frame.b[i] - blc).max(0.0) - ir_sub).max(0.0));
         }
     }
     // Robust 99th-percentile auto-exposure so both dim ambient and bright LED captures preview cleanly
@@ -892,8 +898,8 @@ fn render_linear_frame_to_png(frame: &LinearFrame, is_nir: bool) -> Result<Vec<u
     let p99 = sample
         .get((sample.len() * 99) / 100)
         .copied()
-        .unwrap_or(1023.0)
-        .max(16.0);
+        .unwrap_or(255.0)
+        .max(12.0);
     let inv = 1.0 / p99;
 
     let mut rgba = vec![255u8; n * 4];
