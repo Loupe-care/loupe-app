@@ -281,3 +281,59 @@ async fn wifi_loopback_session_flow() {
     session.disconnect().await;
     server.await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a connected STM32N6570-DK running dk-release over USB-C"]
+async fn live_dk_auth_sign_v1() {
+    use loupe_client_core::crypto::{
+        parse_p256_pubkey_b64, verify_auth_challenge_signature, DeviceCert,
+    };
+
+    let (prev_tx, _prev_rx) = mpsc::channel(32);
+    let (evt_tx, _evt_rx) = mpsc::channel(32);
+    let session = DeviceSession::connect_usb(prev_tx, evt_tx)
+        .await
+        .expect("connect_usb to STM32N6570-DK");
+
+    println!(
+        "Connected: serial={} fw={} proto={} xport={:?}",
+        session.info().serial,
+        session.info().fw_ver,
+        session.info().proto_ver,
+        session.transport_kind()
+    );
+
+    let nonce_1: [u8; 32] = core::array::from_fn(|i| 0x11u8.wrapping_add(i as u8));
+    let rsp1 = session
+        .sign_auth_challenge(nonce_1)
+        .await
+        .expect("sign_auth_challenge #1");
+    println!("RSP1 counter={} sig_len={} cert={}", rsp1.counter, rsp1.sig.len(), rsp1.device_cert_json);
+    assert_eq!(rsp1.sig.len(), 64);
+
+    let cert1: DeviceCert =
+        serde_json::from_str(&rsp1.device_cert_json).expect("parse device_cert_json #1");
+    assert_eq!(cert1.pubkey_alg, "ES256");
+    assert_eq!(cert1.mcu_uid_sha256.len(), 64);
+    let pubkey1 = parse_p256_pubkey_b64(&cert1.pubkey_b64).expect("parse P-256 pubkey #1");
+    verify_auth_challenge_signature(&pubkey1, &nonce_1, rsp1.counter, &rsp1.sig)
+        .expect("verify LOUPE_AUTH_V1 signature #1");
+
+    let nonce_2: [u8; 32] = core::array::from_fn(|i| 0xA5u8.wrapping_add((i * 3) as u8));
+    let rsp2 = session
+        .sign_auth_challenge(nonce_2)
+        .await
+        .expect("sign_auth_challenge #2");
+    println!("RSP2 counter={} sig_len={}", rsp2.counter, rsp2.sig.len());
+    assert_eq!(rsp2.counter, rsp1.counter + 1);
+    assert_ne!(rsp2.sig, rsp1.sig);
+
+    let cert2: DeviceCert =
+        serde_json::from_str(&rsp2.device_cert_json).expect("parse device_cert_json #2");
+    assert_eq!(cert2.pubkey_b64, cert1.pubkey_b64);
+    verify_auth_challenge_signature(&pubkey1, &nonce_2, rsp2.counter, &rsp2.sig)
+        .expect("verify LOUPE_AUTH_V1 signature #2");
+
+    session.disconnect().await;
+    println!("LIVE LOUPE_AUTH_V1 PASS!");
+}
