@@ -1,4 +1,22 @@
+import "@fontsource/inter-tight/400.css";
+import "@fontsource/inter-tight/500.css";
+import "@fontsource/inter-tight/600.css";
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/inter/600.css";
+import "@fontsource/ibm-plex-mono/400.css";
+import "@fontsource/ibm-plex-mono/500.css";
 import "./styles.css";
+import { icon } from "./icons";
+import {
+  captureAppError,
+  getTelemetryPrefs,
+  initTelemetry,
+  setAnalyticsOptIn,
+  setCrashReportingOptIn,
+  trackEvent,
+  trackScreen,
+} from "./telemetry";
 import {
   analyzeLocalCapture,
   authForgotPassword,
@@ -31,6 +49,7 @@ import {
   removeUploadQueueItem,
   requestAiFeedback,
   SAMPLE_LOCAL_CAPTURES,
+  setDemosaicOptions,
   setDeviceConfig,
   setGuidanceConfig,
   subscribeDeviceEvents,
@@ -162,6 +181,7 @@ interface ScanState {
 }
 
 type ThemeMode = "auto" | "light" | "dark";
+type CapturesSubTab = "archive" | "analysis" | "trends";
 
 function isMobilePlatform(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -188,6 +208,7 @@ function resolveTheme(mode: ThemeMode, tab: AppTab): "light" | "dark" {
 
 interface AppState {
   tab: AppTab;
+  capturesSubTab: CapturesSubTab;
   themeMode: ThemeMode;
   profile: ServerProfile;
   authMode: "login" | "register" | "forgot";
@@ -256,6 +277,7 @@ interface AppState {
 
 const state: AppState = {
   tab: "scan",
+  capturesSubTab: "archive",
   themeMode: loadThemeMode(),
   profile: {
     serverUrl: DEFAULT_CLOUD_URL,
@@ -379,6 +401,7 @@ let unlistenDeviceEvents: (() => void) | null = null;
 let ghostBitmapCache = new Map<string, HTMLCanvasElement>();
 let autoCaptureCooldownMs = 0;
 let frameBusy = false;
+let lastRawCfaFrame: PreviewFramePacket | null = null;
 let fpsWindowFrames = 0;
 let fpsWindowStart = performance.now();
 
@@ -388,6 +411,12 @@ function escapeHtml(text: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string" && err.trim()) return err;
+  return fallback;
 }
 
 function formatBytes(bytes: number): string {
@@ -501,6 +530,69 @@ function updateScanHud(): void {
         ? `${formatBytes(s.frameBytes)} · #${s.totalFrames}`
         : "0 frames";
   }
+
+  const streamResEl = document.querySelector<HTMLDivElement>("#stream-res-status");
+  if (streamResEl) {
+    if (s.connection !== "connected") {
+      streamResEl.textContent = "Connect a device to configure stream optics.";
+    } else if (!s.hasFrame || s.frameWidth <= 0) {
+      streamResEl.textContent = s.previewEnabled
+        ? "Waiting for preview frames…"
+        : "Preview streaming paused.";
+    } else if (
+      (s.previewRes === PREVIEW_RES_FULL_1120 ||
+        (s.previewRes === PREVIEW_RES_AUTO && s.transportMode === "usb")) &&
+      !s.frameIsRawCfa &&
+      s.frameWidth <= 320
+    ) {
+      streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} binned RGB (fallback from 1120×1360 — e.g. VENC 320 KB overflow on bright or high-quality scenes; try lowering JPEG quality).`;
+    } else {
+      const modeLabel = s.frameIsRawCfa ? "RAW-CFA" : "RGB JPEG";
+      streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} ${modeLabel}`;
+    }
+  }
+
+  const demosaicNoteEl = document.querySelector<HTMLDivElement>("#demosaic-status-note");
+  if (demosaicNoteEl) {
+    const engineLabel = s.demosaicInRust
+      ? "Rust CPU"
+      : renderer?.usesWebGL2
+        ? "WebGL2 GPU"
+        : "Canvas 2D";
+    if (!s.hasFrame) {
+      demosaicNoteEl.textContent = `Idle · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
+    } else if (s.syntheticActive || s.frameIsRawCfa) {
+      demosaicNoteEl.textContent = `Active on RAW-CFA · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
+    } else {
+      demosaicNoteEl.textContent = `Bypassed — incoming ${s.frameWidth}×${s.frameHeight} RGB JPEG is already demosaiced on-device; switch to 1120 RAW-CFA or Test CFA.`;
+    }
+  }
+}
+
+function syncOpticsControlsDom(): void {
+  const s = state.scan;
+  const prevEnChk = document.querySelector<HTMLInputElement>("#chk-preview-en");
+  if (prevEnChk) {
+    prevEnChk.checked = s.previewEnabled;
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-res]").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.res) === s.previewRes);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-light]").forEach((btn) => {
+    btn.classList.toggle("active", Number(btn.dataset.light) === s.lightMode);
+  });
+  const lightLabel = document.querySelector<HTMLSpanElement>("#label-light-mode");
+  if (lightLabel) {
+    lightLabel.textContent = `Illumination · ${lightModeLabel(s.lightMode)}`;
+  }
+  const qualitySlider = document.querySelector<HTMLInputElement>("#slider-quality");
+  if (qualitySlider) {
+    qualitySlider.value = String(s.jpegQuality);
+  }
+  const qualityVal = document.querySelector<HTMLSpanElement>("#val-quality");
+  if (qualityVal) {
+    qualityVal.textContent = String(s.jpegQuality);
+  }
 }
 
 function updateTelemetryDom(): void {
@@ -546,10 +638,17 @@ function updateTelemetryDom(): void {
     `${t.temp_led_c.toFixed(1)} °C`,
     t.temp_led_c >= 50 ? "err" : t.temp_led_c >= 42 ? "warn" : undefined
   );
-  setTile(
-    "#kpi-batt",
-    t.battery_mv > 0 ? `${t.battery_mv} mV${t.charging ? " ⚡" : ""}` : "—"
-  );
+  const battEl = document.querySelector<HTMLSpanElement>("#kpi-batt");
+  if (battEl) {
+    battEl.className = "v";
+    if (t.battery_mv > 0) {
+      battEl.innerHTML = t.charging
+        ? `${t.battery_mv} mV ${icon("charging", 14)}`
+        : `${t.battery_mv} mV`;
+    } else {
+      battEl.textContent = "—";
+    }
+  }
   setTile("#kpi-hyd", t.hydration_pf > 0 ? `${t.hydration_pf.toFixed(1)} pF` : "—");
   const xportName =
     t.transport === WIRE_XPORT_USB
@@ -573,34 +672,37 @@ function updateBurstDom(): void {
     box.innerHTML = `
       <div class="alert ${b.crc_ok ? "ok" : "err"}">
         <strong>Burst #${b.burst_id}</strong> · ${b.num_frames}× ${b.width}×${b.height} · ${formatBytes(b.payload_bytes)} · CRC ${b.crc_ok ? "PASS" : "FAIL"}
-        <div class="mono" style="margin-top:4px;opacity:0.85;">${escapeHtml(b.saved_path)}</div>
+        <div class="mono mt-sm">${escapeHtml(b.saved_path)}</div>
         ${
           isTauriRuntime()
-            ? `<div class="row" style="margin-top:8px;">
-                <button id="btn-preview-last-burst" class="btn secondary compact" type="button">Preview Frames</button>
-                <button id="btn-analyze-last-burst" class="btn secondary compact" type="button">Analyze Burst Locally</button>
-                <button id="btn-package-last-burst" class="btn compact" type="button">Package as .loupe</button>
+            ? `<div class="row mt-sm">
+                <button id="btn-preview-last-burst" class="btn secondary compact" type="button">${icon("preview", 14)}<span>Preview frames</span></button>
+                <button id="btn-analyze-last-burst" class="btn secondary compact" type="button">${icon("activity", 14)}<span>Analyze locally</span></button>
+                <button id="btn-package-last-burst" class="btn compact" type="button">${icon("package", 14)}<span>Package .loupe</span></button>
               </div>`
             : ""
         }
       </div>`;
     document.querySelector("#btn-preview-last-burst")?.addEventListener("click", () => {
       state.tab = "captures";
+      state.capturesSubTab = "archive";
       void handlePreviewLocalCapture(b.saved_path);
     });
     document.querySelector("#btn-analyze-last-burst")?.addEventListener("click", () => {
       state.tab = "captures";
+      state.capturesSubTab = "analysis";
       void handleAnalyzeLocalPath(b.saved_path);
     });
     document.querySelector("#btn-package-last-burst")?.addEventListener("click", () => {
       void (async () => {
         try {
           const pkg = await packageBurstToLoupe(b.saved_path, state.capturesDir);
-          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}, ${pkg.ca_key_id}) — verified offline!`;
+          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}, ${pkg.ca_key_id}) — verified offline`;
           state.tab = "captures";
+          state.capturesSubTab = "archive";
           await handleRefreshCaptures();
         } catch (err) {
-          state.scan.error = err instanceof Error ? err.message : "Packaging failed.";
+          state.scan.error = errorMessage(err, "Packaging failed.");
           updateStatusDom();
         }
       })();
@@ -638,6 +740,8 @@ async function handleIncomingPreviewFrame(frame: PreviewFramePacket): Promise<vo
   frameBusy = true;
   try {
     state.scan.syntheticActive = false;
+    lastRawCfaFrame =
+      frame.isRawCfa && frame.encoding === "jpeg" ? frame : null;
     await renderer.renderFrame(frame);
 
     const canvas = document.querySelector<HTMLCanvasElement>("#preview-canvas");
@@ -659,7 +763,7 @@ async function handleIncomingPreviewFrame(frame: PreviewFramePacket): Promise<vo
     }
     updateScanHud();
   } catch (err) {
-    state.scan.error = err instanceof Error ? err.message : "Failed to render preview frame.";
+    state.scan.error = errorMessage(err, "Failed to render preview frame.");
     updateStatusDom();
   } finally {
     frameBusy = false;
@@ -692,6 +796,8 @@ async function ensureEventSubscription(): Promise<void> {
       if (cfg.preview_res !== undefined) {
         state.scan.previewRes = cfg.preview_res;
       }
+      syncOpticsControlsDom();
+      updateScanHud();
     },
     onStatus: (st) => {
       const formatted = formatStatusEvent(st);
@@ -734,6 +840,7 @@ async function handleConnectDevice(): Promise<void> {
   state.scan.totalFrames = 0;
   state.scan.fps = 0;
   state.scan.hasFrame = false;
+  lastRawCfaFrame = null;
   render();
 
   try {
@@ -746,6 +853,8 @@ async function handleConnectDevice(): Promise<void> {
       {
         wifiAddr: state.scan.wifiAddr,
         demosaicInRust: state.scan.demosaicInRust,
+        gammaMode: state.scan.gammaMode,
+        irSubtractWeight: state.scan.irSubtractWeight,
       }
     );
 
@@ -766,7 +875,7 @@ async function handleConnectDevice(): Promise<void> {
     state.scan.connection = "disconnected";
     state.scan.hello = null;
     state.scan.error =
-      err instanceof Error ? err.message : "Failed to connect to Loupe device.";
+      errorMessage(err, "Failed to connect to Loupe device.");
   }
   render();
 }
@@ -786,6 +895,7 @@ async function handleDisconnectDevice(): Promise<void> {
   state.scan.statusKind = "warn";
   state.scan.statusNote = "Disconnected cleanly (CMD_BYE).";
   frameBusy = false;
+  lastRawCfaFrame = null;
   render();
 
   try {
@@ -822,11 +932,13 @@ async function pushDeviceConfig(mask: number, partial: Partial<DeviceConfig>): P
     if (applied.preview_res !== undefined) {
       state.scan.previewRes = applied.preview_res;
     }
+    syncOpticsControlsDom();
+    updateScanHud();
     state.scan.error = null;
     updateStatusDom();
   } catch (err) {
     state.scan.error =
-      err instanceof Error ? err.message : "Failed to apply device config.";
+      errorMessage(err, "Failed to apply device config.");
     updateStatusDom();
   }
 }
@@ -852,7 +964,7 @@ async function handleCaptureBurst(): Promise<void> {
     await handleRefreshCaptures();
   } catch (err) {
     state.scan.error =
-      err instanceof Error ? err.message : "Burst capture failed.";
+      errorMessage(err, "Burst capture failed.");
   } finally {
     state.scan.burstInProgress = false;
     if (btn) btn.disabled = state.scan.connection !== "connected";
@@ -910,6 +1022,7 @@ async function loadSyntheticStrategyBPattern(): Promise<void> {
   }
   state.scan.hasFrame = true;
   state.scan.syntheticActive = true;
+  lastRawCfaFrame = null;
   state.scan.frameIsRawCfa = true;
   state.scan.frameEncoding = "jpeg";
   state.scan.frameWidth = w;
@@ -923,11 +1036,17 @@ async function loadSyntheticStrategyBPattern(): Promise<void> {
 async function handleRefreshGuidanceCandidates(): Promise<void> {
   try {
     state.scan.guidanceCandidates = await listGuidanceCandidates(state.capturesDir);
+    const topCandidates = state.scan.guidanceCandidates.slice(0, 10);
+    const current = state.scan.guidanceSelectedPaths.slice(0, 1);
     if (
-      state.scan.guidanceSelectedPaths.length === 0 &&
-      state.scan.guidanceCandidates.length > 0
+      current.length === 1 &&
+      topCandidates.some((c) => c.path === current[0])
     ) {
-      state.scan.guidanceSelectedPaths = [state.scan.guidanceCandidates[0].path];
+      state.scan.guidanceSelectedPaths = current;
+    } else if (topCandidates.length > 0) {
+      state.scan.guidanceSelectedPaths = [topCandidates[0].path];
+    } else {
+      state.scan.guidanceSelectedPaths = [];
     }
   } catch {
     // ignore scan listing errors
@@ -960,14 +1079,15 @@ async function handleSetGuidanceEnabled(enabled: boolean): Promise<void> {
   try {
     if (enabled) {
       await handleRefreshGuidanceCandidates();
-      const paths =
+      const paths = (
         state.scan.guidanceSelectedPaths.length > 0
           ? state.scan.guidanceSelectedPaths
-          : state.scan.guidanceCandidates.slice(0, 1).map((c) => c.path);
+          : state.scan.guidanceCandidates.slice(0, 1).map((c) => c.path)
+      ).slice(0, 1);
       const cfg = await setGuidanceConfig(true, paths, state.capturesDir);
       state.scan.guidanceEnabled = cfg.enabled;
-      state.scan.guidanceSelectedPaths = cfg.selected_paths;
-      for (const p of cfg.selected_paths) {
+      state.scan.guidanceSelectedPaths = cfg.selected_paths.slice(0, 1);
+      for (const p of state.scan.guidanceSelectedPaths) {
         await loadGhostCanvas(p);
       }
       if (!cfg.enabled) {
@@ -982,7 +1102,7 @@ async function handleSetGuidanceEnabled(enabled: boolean): Promise<void> {
     }
   } catch (err) {
     state.scan.guidanceEnabled = false;
-    state.scan.error = err instanceof Error ? err.message : "Failed to update guidance.";
+    state.scan.error = errorMessage(err, "Failed to update guidance.");
   } finally {
     state.scan.guidanceBusy = false;
     render();
@@ -1039,17 +1159,17 @@ function renderGuidanceVectorSvg(
       const ly = lm.live_y * H;
       const resid = Math.hypot(lx - rx, ly - ry);
       const aligned = est.state === "locked" || resid < 4.5;
-      const dotColor = aligned ? "#34d399" : lm.matched ? "#f59e0b" : "#94a3b8";
+      const dotColor = aligned ? "#5ec294" : lm.matched ? "#dfa95a" : "#94928b";
 
       if (resid >= 1.5) {
         lmLines.push(
           `<line x1="${lx.toFixed(1)}" y1="${ly.toFixed(1)}" x2="${rx.toFixed(1)}" y2="${ry.toFixed(1)}" stroke="${dotColor}" stroke-opacity="0.6" stroke-width="1.2" stroke-dasharray="${lm.matched ? "" : "2 2"}" />`
         );
       }
-      // Target reference ring (cyan) + live landmark dot (amber -> emerald on lock)
+      // Target reference ring (cobalt) + live landmark dot (amber -> positive on lock)
       lmDots.push(
-        `<circle cx="${rx.toFixed(1)}" cy="${ry.toFixed(1)}" r="3.4" fill="none" stroke="#38bdf8" stroke-opacity="0.85" stroke-width="1.2" />` +
-          `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.6" fill="${dotColor}" stroke="rgba(0,0,0,0.65)" stroke-width="0.9" />`
+        `<circle cx="${rx.toFixed(1)}" cy="${ry.toFixed(1)}" r="3.4" fill="none" stroke="#7da5db" stroke-opacity="0.85" stroke-width="1.2" />` +
+          `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="2.6" fill="${dotColor}" stroke="rgba(22,22,21,0.7)" stroke-width="0.9" />`
       );
     }
     parts.push(`<g class="gv-landmarks">${lmLines.join("")}${lmDots.join("")}</g>`);
@@ -1058,20 +1178,20 @@ function renderGuidanceVectorSvg(
   if (est.state === "locked") {
     parts.push(`
       <g transform="translate(${cx}, ${cy})">
-        <circle cx="0" cy="0" r="42" fill="none" stroke="rgba(0,0,0,0.55)" stroke-width="5.5" />
-        <circle cx="0" cy="0" r="42" fill="none" stroke="#34d399" stroke-width="2.8" />
-        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="rgba(0,0,0,0.6)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
-        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
-        <rect x="-72" y="106" width="144" height="24" rx="12" fill="rgba(16, 24, 20, 0.84)" stroke="#34d399" stroke-width="1.1" />
-        <text x="0" y="122" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">Aligned · Hold steady</text>
+        <circle cx="0" cy="0" r="42" fill="none" stroke="rgba(22,22,21,0.6)" stroke-width="5" />
+        <circle cx="0" cy="0" r="42" fill="none" stroke="#5ec294" stroke-width="2.5" />
+        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="rgba(22,22,21,0.65)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M -13 1 L -4 10 L 15 -9" fill="none" stroke="#5ec294" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        <rect x="-76" y="108" width="152" height="24" rx="3" fill="rgba(22, 22, 21, 0.90)" stroke="#5ec294" stroke-width="1" />
+        <text x="0" y="124" text-anchor="middle" fill="#9de0bf" font-size="11" font-weight="500" font-family="IBM Plex Mono, monospace">Aligned · Hold steady</text>
       </g>
     `);
     svg.innerHTML = parts.join("");
     return;
   }
 
-  const color = est.state === "aligning" ? "#38bdf8" : "#f59e0b";
-  const textFill = est.state === "aligning" ? "#e0f2fe" : "#fef3c7";
+  const color = est.state === "aligning" ? "#7da5db" : "#dfa95a";
+  const textFill = est.state === "aligning" ? "#f5f4f0" : "#f5f4f0";
 
   // Layer 2: Floating Docking Target Brackets offset by (dx_px, dy_px, dtheta_deg)
   const dockX = Math.max(-72, Math.min(72, est.dx_px));
@@ -1121,15 +1241,15 @@ function renderGuidanceVectorSvg(
       <path d="${arcPath}" fill="none" stroke="rgba(0,0,0,0.6)" stroke-width="5" stroke-linecap="round" />
       <path d="${arcPath}" fill="none" stroke="${color}" stroke-width="2.5" stroke-linecap="round" />
       <polygon points="${headPts}" fill="${color}" />
-      <rect x="-32" y="-88" width="64" height="19" rx="9.5" fill="rgba(15, 23, 42, 0.84)" stroke="${color}" stroke-width="1" />
-      <text x="0" y="-75" text-anchor="middle" fill="${textFill}" font-size="10" font-weight="600" font-family="system-ui, sans-serif">${cw ? "↻" : "↺"} ${Math.abs(est.dtheta_deg).toFixed(0)}°</text>
+      <rect x="-34" y="-88" width="68" height="20" rx="3" fill="rgba(22, 22, 21, 0.88)" stroke="${color}" stroke-width="1" />
+      <text x="0" y="-74" text-anchor="middle" fill="${textFill}" font-size="11" font-weight="500" font-family="IBM Plex Mono, monospace">${cw ? "CW" : "CCW"} ${Math.abs(est.dtheta_deg).toFixed(0)}°</text>
     `);
   }
 
   const cue = formatMoveCue(est.dx_mm, est.dy_mm, est.dtheta_deg);
   centerParts.push(`
-    <rect x="-102" y="108" width="204" height="24" rx="12" fill="rgba(15, 23, 42, 0.86)" stroke="${color}" stroke-width="1.1" />
-    <text x="0" y="124" text-anchor="middle" fill="${textFill}" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${escapeHtml(cue)}</text>
+    <rect x="-104" y="108" width="208" height="24" rx="3" fill="rgba(22, 22, 21, 0.90)" stroke="${color}" stroke-width="1" />
+    <text x="0" y="124" text-anchor="middle" fill="${textFill}" font-size="11" font-weight="500" font-family="IBM Plex Mono, monospace">${escapeHtml(cue)}</text>
   `);
 
   parts.push(`<g transform="translate(${cx}, ${cy})">${centerParts.join("")}</g>`);
@@ -1163,22 +1283,22 @@ function updateGuidanceHud(): void {
 
   hud.dataset.state = est.state;
   const distMm = Math.hypot(est.dx_mm, est.dy_mm);
-  const hArrow = est.dx_mm > 0.3 ? "→" : est.dx_mm < -0.3 ? "←" : "•";
-  const vArrow = est.dy_mm > 0.3 ? "↓" : est.dy_mm < -0.3 ? "↑" : "•";
-  const rArrow = est.dtheta_deg > 1.0 ? "↻" : est.dtheta_deg < -1.0 ? "↺" : "•";
+  const dxStr = `${est.dx_mm >= 0 ? "+" : ""}${est.dx_mm.toFixed(1)}`;
+  const dyStr = `${est.dy_mm >= 0 ? "+" : ""}${est.dy_mm.toFixed(1)}`;
+  const dtStr = `${est.dtheta_deg >= 0 ? "+" : ""}${est.dtheta_deg.toFixed(0)}°`;
   const title =
     est.state === "locked"
-      ? "LOCKED"
+      ? "Locked"
       : est.state === "aligning"
-        ? "ALIGNING"
+        ? "Aligning"
         : est.state === "near"
-          ? "NEAR"
-          : "SEARCHING";
+          ? "Near"
+          : "Searching";
 
   hud.innerHTML = `
     <span class="guide-ring"></span>
     <span class="guide-state">${title}</span>
-    <span class="guide-vec">${hArrow} ${Math.abs(est.dx_mm).toFixed(1)} mm · ${vArrow} ${Math.abs(est.dy_mm).toFixed(1)} mm · ${rArrow} ${Math.abs(est.dtheta_deg).toFixed(0)}°</span>
+    <span class="guide-vec">dx ${dxStr} · dy ${dyStr} mm · ${dtStr}</span>
     <span class="guide-meta">${escapeHtml(est.matched_label)} · NCC ${est.ncc.toFixed(2)} · Δ${distMm.toFixed(1)} mm</span>
   `;
 
@@ -1217,7 +1337,7 @@ async function handleDiscoverServer(url: string): Promise<void> {
   } catch (err) {
     state.discoveryStatus = null;
     state.discoveryError =
-      err instanceof Error ? err.message : "Failed to discover server capabilities.";
+      errorMessage(err, "Failed to discover server capabilities.");
   }
   render();
 }
@@ -1293,7 +1413,7 @@ async function handlePreviewLocalCapture(path: string): Promise<void> {
     state.frameGalleryUrls = urls;
   } catch (err) {
     state.frameGalleryError =
-      err instanceof Error ? err.message : "Failed to load burst frame previews.";
+      errorMessage(err, "Failed to load burst frame previews.");
   } finally {
     state.frameGalleryBusy = false;
     render();
@@ -1325,7 +1445,7 @@ async function handleAnalyzeLocalPath(path: string): Promise<void> {
     recordLocalAnalysisHistory(summary);
     state.statusBanner = `Analyzed ${summary.frame_count} frames locally in ${summary.elapsed_ms.toFixed(0)} ms.`;
   } catch (err) {
-    state.localAnalysisError = err instanceof Error ? err.message : "Local analysis failed.";
+    state.localAnalysisError = errorMessage(err, "Local analysis failed.");
   } finally {
     state.localAnalysisBusy = false;
     render();
@@ -1352,7 +1472,7 @@ async function handleCompareLocalScans(): Promise<void> {
     state.compareFollowupUrl = fUrl;
     state.compareSwipePct = 50;
   } catch (err) {
-    state.compareError = err instanceof Error ? err.message : "Comparison failed.";
+    state.compareError = errorMessage(err, "Comparison failed.");
   } finally {
     state.compareBusy = false;
     render();
@@ -1394,7 +1514,7 @@ async function handleRefreshCaptures(): Promise<void> {
     state.statusBanner = `Loaded ${state.captures.length} local .loupe archive(s).`;
   } catch (err) {
     state.statusBanner =
-      err instanceof Error ? err.message : "Failed to scan local captures.";
+      errorMessage(err, "Failed to scan local captures.");
   }
   render();
 }
@@ -1409,7 +1529,7 @@ async function handleVerifyArchivePath(path: string): Promise<void> {
     state.verifyResult = await verifyLoupeArchive(path);
   } catch (err) {
     state.verifyError =
-      err instanceof Error ? err.message : "Verification failed.";
+      errorMessage(err, "Verification failed.");
   }
   render();
 }
@@ -1429,7 +1549,7 @@ async function handleRefreshUploadQueue(): Promise<void> {
     state.uploadQueue = await listUploadQueue();
   } catch (err) {
     state.uploadQueueError =
-      err instanceof Error ? err.message : "Failed to load upload queue.";
+      errorMessage(err, "Failed to load upload queue.");
   }
   render();
 }
@@ -1442,7 +1562,7 @@ async function handleEnqueueUpload(path: string): Promise<void> {
     state.statusBanner = "Added archive to offline sync queue.";
   } catch (err) {
     state.uploadQueueError =
-      err instanceof Error ? err.message : "Failed to enqueue archive.";
+      errorMessage(err, "Failed to enqueue archive.");
   }
   render();
 }
@@ -1461,7 +1581,7 @@ async function handleProcessUploadQueue(): Promise<void> {
         : `Sync finished (${pendingCount} item(s) remaining).`;
   } catch (err) {
     state.uploadQueueError =
-      err instanceof Error ? err.message : "Offline queue sync failed.";
+      errorMessage(err, "Offline queue sync failed.");
   } finally {
     state.uploadQueueBusy = false;
     render();
@@ -1473,7 +1593,7 @@ async function handleRemoveQueueItem(id: string): Promise<void> {
     state.uploadQueue = await removeUploadQueueItem(id);
   } catch (err) {
     state.uploadQueueError =
-      err instanceof Error ? err.message : "Failed to remove queued item.";
+      errorMessage(err, "Failed to remove queued item.");
   }
   render();
 }
@@ -1490,7 +1610,7 @@ async function handleClaimConnectedDevice(): Promise<void> {
     await handleRefreshCloudDevices();
   } catch (err) {
     state.cloudDevicesError =
-      err instanceof Error ? err.message : "Device claiming failed.";
+      errorMessage(err, "Device claiming failed.");
   } finally {
     state.claimingDevice = false;
     render();
@@ -1537,7 +1657,7 @@ async function handleExportCsv(): Promise<void> {
     const saved = await exportAnalysisReport(`loupe-cosmetic-trends-${stamp}.csv`, rows.join("\n"));
     state.exportStatus = `Exported CSV: ${saved}`;
   } catch (err) {
-    state.exportStatus = err instanceof Error ? err.message : "CSV export failed.";
+    state.exportStatus = errorMessage(err, "CSV export failed.");
   }
   render();
 }
@@ -1596,7 +1716,7 @@ async function handleExportHtmlReport(): Promise<void> {
     const saved = await exportAnalysisReport(`loupe-cosmetic-report-${stamp}.html`, htmlDoc);
     state.exportStatus = `Exported printable HTML report: ${saved}`;
   } catch (err) {
-    state.exportStatus = err instanceof Error ? err.message : "Report export failed.";
+    state.exportStatus = errorMessage(err, "Report export failed.");
   }
   render();
 }
@@ -1648,7 +1768,7 @@ async function handleRequestAiFeedback(): Promise<void> {
       byoApiKey: state.aiByoKey || undefined,
     });
   } catch (err) {
-    state.aiError = err instanceof Error ? err.message : "AI feedback request failed.";
+    state.aiError = errorMessage(err, "AI feedback request failed.");
   } finally {
     state.aiBusy = false;
     render();
@@ -1685,7 +1805,7 @@ async function handleAuthSubmit(
         : `Signed in as ${state.profile.email}.`;
     await refreshCloudData();
   } catch (err) {
-    state.authError = err instanceof Error ? err.message : "Authentication failed.";
+    state.authError = errorMessage(err, "Authentication failed.");
   } finally {
     state.authBusy = false;
     render();
@@ -1749,7 +1869,7 @@ async function handleRefreshCloudDevices(): Promise<void> {
     state.cloudDevices = await listCloudDevices();
   } catch (err) {
     state.cloudDevicesError =
-      err instanceof Error ? err.message : "Failed to load devices.";
+      errorMessage(err, "Failed to load devices.");
   } finally {
     state.cloudDevicesLoading = false;
     render();
@@ -1765,7 +1885,7 @@ async function handleUnlinkCloudDevice(deviceId: string): Promise<void> {
     await handleRefreshCloudDevices();
   } catch (err) {
     state.cloudDevicesError =
-      err instanceof Error ? err.message : "Failed to unlink device.";
+      errorMessage(err, "Failed to unlink device.");
     render();
   }
 }
@@ -1795,7 +1915,7 @@ async function handleCreateBodySite(label: string, notes?: string): Promise<void
     state.statusBanner = `Created body site "${created.label}".`;
   } catch (err) {
     state.cloudCapturesError =
-      err instanceof Error ? err.message : "Failed to create body site.";
+      errorMessage(err, "Failed to create body site.");
   }
   render();
 }
@@ -1809,7 +1929,7 @@ async function handleRefreshCloudCaptures(): Promise<void> {
     state.cloudCaptures = await listCloudCaptures(state.cloudSiteFilterId || undefined);
   } catch (err) {
     state.cloudCapturesError =
-      err instanceof Error ? err.message : "Failed to load cloud captures.";
+      errorMessage(err, "Failed to load cloud captures.");
   } finally {
     state.cloudCapturesLoading = false;
     render();
@@ -1826,7 +1946,7 @@ async function handleUploadLocalCapture(path: string): Promise<void> {
     await handleRefreshCloudCaptures();
     await handleViewCaptureResults(resp.capture.id);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : "Upload failed.";
+    const msg = errorMessage(err, "Upload failed.");
     if (isTauriRuntime()) {
       try {
         await enqueueUpload(path, state.selectedBodySiteId || undefined);
@@ -1876,7 +1996,7 @@ async function handleViewCaptureResults(captureId: string): Promise<void> {
     }
   } catch (err) {
     state.cloudCapturesError =
-      err instanceof Error ? err.message : "Failed to fetch analysis results.";
+      errorMessage(err, "Failed to fetch analysis results.");
   } finally {
     state.resultsLoading = false;
     render();
@@ -1884,10 +2004,7 @@ async function handleViewCaptureResults(captureId: string): Promise<void> {
 }
 
 function renderThemeIcon(theme: "light" | "dark"): string {
-  if (theme === "dark") {
-    return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
-  }
-  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+  return theme === "dark" ? icon("sun", 16) : icon("moon", 16);
 }
 
 function renderTopbar(activeTheme: "light" | "dark"): string {
@@ -1900,10 +2017,10 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
         : "";
   const statusText =
     s.connection === "connected"
-      ? escapeHtml(s.hello?.serial || "CONNECTED")
+      ? escapeHtml(s.hello?.serial || "Connected")
       : s.connection === "connecting"
-        ? "LINKING"
-        : "STANDBY";
+        ? "Linking"
+        : "Standby";
 
   const themeLabel =
     state.themeMode === "auto"
@@ -1918,7 +2035,7 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 512 512" width="21" height="21">
+          <svg viewBox="0 0 512 512" width="22" height="22">
             <g fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="256" cy="256" r="240.00"/>
               <circle cx="256" cy="256" r="45.71"/>
@@ -1927,7 +2044,7 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
             </g>
           </svg>
         </span>
-        <span>loupe</span>
+        <span>Loupe</span>
       </div>
       <div class="topbar-meta">
         <span class="status-inline ${statusClass}">
@@ -1935,7 +2052,7 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
           <span>${statusText}</span>
         </span>
         <span class="topbar-divider" aria-hidden="true"></span>
-        <button id="btn-theme-toggle" class="theme-toggle" type="button" title="Switch Light / Dark Theme">
+        <button id="btn-theme-toggle" class="theme-toggle" type="button" title="Switch light or dark theme">
           ${renderThemeIcon(activeTheme)}
           <span>${themeLabel}</span>
         </button>
@@ -1945,34 +2062,17 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
 }
 
 function renderNav(): string {
-  const tabs: Array<{ id: AppTab; label: string; count?: number; icon: string }> = [
-    {
-      id: "scan",
-      label: "Scan",
-      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></svg>`,
-    },
-    {
-      id: "captures",
-      label: "Captures",
-      count: state.captures.length,
-      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 10h18M9 10v10"/></svg>`,
-    },
+  const tabs: Array<{ id: AppTab; label: string; count?: number; iconHtml: string }> = [
+    { id: "scan", label: "Scan", iconHtml: icon("scan", 16) },
+    { id: "captures", label: "Captures", count: state.captures.length, iconHtml: icon("archive", 16) },
     {
       id: "devices",
       label: "Devices",
       count: state.cloudDevices.length + (state.scan.connection === "connected" ? 1 : 0),
-      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><circle cx="12" cy="11" r="3"/><path d="M10 17h4"/></svg>`,
+      iconHtml: icon("device", 16),
     },
-    {
-      id: "auth",
-      label: "Server",
-      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/></svg>`,
-    },
-    {
-      id: "settings",
-      label: "Settings",
-      icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="var(--bg)"/><circle cx="15" cy="17" r="2" fill="var(--bg)"/></svg>`,
-    },
+    { id: "auth", label: "Server", iconHtml: icon("server", 16) },
+    { id: "settings", label: "Settings", iconHtml: icon("settings", 16) },
   ];
   return `
     <nav class="nav" aria-label="Primary navigation">
@@ -1980,7 +2080,7 @@ function renderNav(): string {
         .map(
           (t) =>
             `<button data-tab="${t.id}" class="${state.tab === t.id ? "active" : ""}" type="button">
-              ${t.icon}
+              ${t.iconHtml}
               <span>${t.label}</span>
               ${t.count !== undefined ? `<span class="nav-count">${t.count}</span>` : ""}
             </button>`
@@ -2009,17 +2109,17 @@ function renderScanView(): string {
           <div class="row">
             <span class="status-inline ${connected ? "ok" : ""}">
               <span class="status-dot"></span>
-              <span>${connected ? "LIVE FEED" : "OPTICAL STANDBY"}</span>
+              <span>${connected ? "Live feed" : "Optical standby"}</span>
             </span>
             ${
               connected
                 ? `<span id="board-status-badge" class="tag ${s.hasTofSensor ? "cobalt" : "warn"}">${
                     s.hasTofSensor === true
-                      ? "ToF Active"
+                      ? "ToF active"
                       : s.hasTofSensor === false
-                        ? "Bench / No ToF"
+                        ? "Bench · no ToF"
                         : s.isDkBoard
-                          ? "Bench / DK"
+                          ? "Bench · DK"
                           : "Probing ToF"
                   }</span>`
                 : ""
@@ -2032,10 +2132,10 @@ function renderScanView(): string {
           </div>
           <div class="row">
             <button id="btn-synthetic-pattern" class="btn secondary compact" type="button">
-              Test CFA
+              ${icon("play", 14)}<span>Test CFA</span>
             </button>
             <button id="btn-toggle-reticle" class="btn secondary compact" type="button">
-              Reticle: ${s.showReticle ? "ON" : "OFF"}
+              ${icon("reticle", 14)}<span>Reticle: ${s.showReticle ? "On" : "Off"}</span>
             </button>
           </div>
         </div>
@@ -2052,7 +2152,7 @@ function renderScanView(): string {
           </div>
 
           <div id="viewport-empty" class="viewport-empty ${s.hasFrame ? "hidden" : ""}">
-            <svg viewBox="0 0 512 512" width="54" height="54" aria-hidden="true">
+            <svg viewBox="0 0 512 512" width="52" height="52" aria-hidden="true">
               <g fill="none" stroke="currentColor" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="256" cy="256" r="240.00"/>
                 <circle cx="256" cy="256" r="45.71"/>
@@ -2060,20 +2160,20 @@ function renderScanView(): string {
                 <path d="M 256.00 409.51 C 327.85 409.51, 391.24 364.45, 413.13 321.09 C 344.78 308.07, 332.03 373.25, 256.00 373.25 C 179.97 373.25, 167.22 308.07, 98.87 321.09 C 120.76 364.45, 184.15 409.51, 256.00 409.51 Z"/>
               </g>
             </svg>
-            <span class="empty-title">No Optical Signal</span>
+            <span class="empty-title">No optical signal</span>
             <p>
               ${
                 tauri
                   ? isMobilePlatform()
-                    ? "Join the Loupe Wi-Fi SoftAP and connect to stream live RGB-IR preview."
-                    : "Connect Loupe over USB-C or Wi-Fi SoftAP to stream live optical preview."
-                  : "Web Preview mode. Click Test CFA to inspect the WebGL2 RGB-IR demosaic shader."
+                    ? "Join the Loupe Wi-Fi SoftAP and connect to stream live RGB-IR preview"
+                    : "Connect Loupe over USB-C or Wi-Fi SoftAP to stream live optical preview"
+                  : "Web preview mode — click Test CFA to inspect the WebGL2 RGB-IR demosaic shader"
               }
             </p>
           </div>
 
           <div class="viewport-hud-top">
-            <span id="hud-mode" class="hud-chip">IDLE</span>
+            <span id="hud-mode" class="hud-chip">Idle</span>
             <span id="hud-fps" class="hud-chip">— fps</span>
           </div>
           <div class="viewport-hud-bottom">
@@ -2083,10 +2183,10 @@ function renderScanView(): string {
         </div>
       </section>
 
-      <!-- Control & Telemetry Sidebar -->
-      <aside class="scan-sidebar">
+      <!-- Flattened Instrument Inspector (single hairline-divided panel) -->
+      <aside class="panel-stack">
         <!-- Connection -->
-        <section class="card stack-sm">
+        <section class="panel-section">
           <h3>Connection</h3>
           <div class="segmented">
             <button data-transport="usb" class="${s.transportMode === "usb" ? "active" : ""}" ${connected || connecting ? "disabled" : ""}>USB-C</button>
@@ -2096,8 +2196,8 @@ function renderScanView(): string {
           ${
             s.transportMode === "wifi"
               ? `
-            <div class="field" style="margin-bottom:0;">
-              <label for="wifi-addr-input">Device Address</label>
+            <div class="field compact-field">
+              <label for="wifi-addr-input">Device address</label>
               <input id="wifi-addr-input" type="text" value="${escapeHtml(s.wifiAddr)}" ${connected || connecting ? "disabled" : ""} />
             </div>`
               : ""
@@ -2105,148 +2205,167 @@ function renderScanView(): string {
 
           ${
             connected
-              ? `<button id="btn-disconnect" class="btn secondary full">Disconnect</button>`
-              : `<button id="btn-connect" class="btn full" ${!tauri || connecting ? "disabled" : ""}>${connecting ? "Connecting…" : `Connect ${s.transportMode === "usb" ? "USB-C" : "Wi-Fi"}`}</button>`
+              ? `<button id="btn-disconnect" class="btn secondary full">${icon("unlink", 16)}<span>Disconnect</span></button>`
+              : `<button id="btn-connect" class="btn full" ${!tauri || connecting ? "disabled" : ""}>${icon("link", 16)}<span>${connecting ? "Connecting…" : `Connect ${s.transportMode === "usb" ? "USB-C" : "Wi-Fi"}`}</span></button>`
           }
         </section>
 
         <!-- Burst Capture -->
-        <section class="card stack-sm">
-          <h3>Multispectral Burst</h3>
+        <section class="panel-section">
+          <h3>Multispectral burst</h3>
           <label class="checkbox-row">
             <span>Require skin seal (ToF gate)</span>
             <input id="chk-skin-seal" type="checkbox" ${s.requireSkinSeal ? "checked" : ""} />
           </label>
           <button id="btn-capture-burst" class="btn full" ${!connected || s.burstInProgress ? "disabled" : ""}>
-            Capture 12-Frame RAW10 Burst
+            ${icon("scan", 16)}<span>Capture 12-frame RAW10 burst</span>
           </button>
           <div id="burst-status-box"></div>
         </section>
 
-        <!-- Opt-In Guided Re-Scan -->
-        <section class="card stack-sm">
-          <h3>Guided Re-Scan</h3>
-          <label class="checkbox-row">
-            <span>Compare with previous scan(s)</span>
-            <input id="chk-guidance-en" type="checkbox" ${s.guidanceEnabled ? "checked" : ""} ${!tauri || s.guidanceBusy ? "disabled" : ""} />
-          </label>
-          ${
-            s.guidanceEnabled
-              ? `
-            <div class="guidance-ref-list">
-              ${
-                s.guidanceCandidates.length === 0
-                  ? `<div class="muted">No saved scans found in ${escapeHtml(state.capturesDir)}.</div>`
-                  : s.guidanceCandidates
-                      .slice(0, 8)
-                      .map(
-                        (c, idx) => `
-                <label class="checkbox-row guidance-ref-item">
-                  <span class="mono">${escapeHtml(c.filename)}${idx === 0 ? " (latest)" : ""}</span>
-                  <input type="checkbox" data-guide-ref="${escapeHtml(c.path)}" ${s.guidanceSelectedPaths.includes(c.path) ? "checked" : ""} />
-                </label>
-              `
-                      )
-                      .join("")
-              }
-            </div>
-            <div class="slider-row">
-              <div class="slider-head">
-                <label for="slider-ghost-opacity">Ghost Opacity</label>
-                <span id="val-ghost-opacity" class="val">${Math.round(s.guidanceOpacity * 100)}%</span>
-              </div>
-              <input id="slider-ghost-opacity" type="range" min="0" max="0.6" step="0.05" value="${s.guidanceOpacity}" />
-            </div>
-            <label class="checkbox-row">
-              <span>Show landmark point cloud</span>
-              <input id="chk-guidance-landmarks" type="checkbox" ${s.guidanceShowLandmarks ? "checked" : ""} />
-            </label>
-            <label class="checkbox-row">
-              <span>Auto-capture when locked</span>
-              <input id="chk-guidance-autocap" type="checkbox" ${s.guidanceAutoCapture ? "checked" : ""} />
-            </label>
-          `
-              : `<div class="muted">${tauri ? "Opt-in SE(2) area matcher (defaults to latest scan)." : "Available in Tauri desktop/mobile runtime."}</div>`
-          }
-        </section>
-
-        <!-- Live Optics Config -->
-        <section class="card stack-sm">
-          <h3>Optics &amp; Stream</h3>
-          <label class="checkbox-row">
-            <span>Stream live preview</span>
-            <input id="chk-preview-en" type="checkbox" ${s.previewEnabled ? "checked" : ""} ${!connected ? "disabled" : ""} />
-          </label>
-
-          <div>
-            <div class="muted" style="margin-bottom:4px;font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:0.06em;">Resolution</div>
-            <div class="segmented">
-              <button data-res="${PREVIEW_RES_AUTO}" class="${s.previewRes === PREVIEW_RES_AUTO ? "active" : ""}" ${!connected ? "disabled" : ""}>Auto</button>
-              <button data-res="${PREVIEW_RES_FULL_1120}" class="${s.previewRes === PREVIEW_RES_FULL_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>1120</button>
-              <button data-res="${PREVIEW_RES_BINNED_272}" class="${s.previewRes === PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>272</button>
-            </div>
-          </div>
-
-          <div>
-            <div class="muted" style="margin-bottom:4px;font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:0.06em;">Illumination (${lightModeLabel(s.lightMode)})</div>
-            <div class="segmented">
-              <button data-light="${LIGHT_MODE_WHITE_PAR}" class="${s.lightMode === LIGHT_MODE_WHITE_PAR ? "active" : ""}" ${!connected ? "disabled" : ""}>Par</button>
-              <button data-light="${LIGHT_MODE_WHITE_XPOL}" class="${s.lightMode === LIGHT_MODE_WHITE_XPOL ? "active" : ""}" ${!connected ? "disabled" : ""}>X-Pol</button>
-              <button data-light="${LIGHT_MODE_WHITE_ALL}" class="${s.lightMode === LIGHT_MODE_WHITE_ALL ? "active" : ""}" ${!connected ? "disabled" : ""}>All</button>
-              <button data-light="${LIGHT_MODE_OFF}" class="${s.lightMode === LIGHT_MODE_OFF ? "active" : ""}" ${!connected ? "disabled" : ""}>Off</button>
-            </div>
-          </div>
-
-          <div class="slider-row">
-            <div class="slider-head">
-              <label for="slider-quality">JPEG Quality</label>
-              <span id="val-quality" class="val">${s.jpegQuality}</span>
-            </div>
-            <input id="slider-quality" type="range" min="40" max="90" step="5" value="${s.jpegQuality}" ${!connected ? "disabled" : ""} />
-          </div>
-        </section>
-
-        <!-- Strategy B Demosaic -->
-        <section class="card stack-sm">
-          <h3>RGB-IR Demosaic</h3>
-          <div>
-            <div class="muted" style="margin-bottom:4px;font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:0.06em;">Engine</div>
-            <div class="segmented">
-              <button data-engine="gpu" class="${!s.demosaicInRust ? "active" : ""}" ${connected || connecting ? "disabled" : ""}>WebGL2 GPU</button>
-              <button data-engine="rust" class="${s.demosaicInRust ? "active" : ""}" ${connected || connecting ? "disabled" : ""}>Rust CPU</button>
-            </div>
-          </div>
-
-          <div>
-            <div class="muted" style="margin-bottom:4px;font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:0.06em;">Gamma Curve</div>
-            <div class="segmented">
-              <button data-gamma="sqrt" class="${s.gammaMode === "sqrt" ? "active" : ""}">Sqrt</button>
-              <button data-gamma="srgb" class="${s.gammaMode === "srgb" ? "active" : ""}">sRGB</button>
-              <button data-gamma="linear" class="${s.gammaMode === "linear" ? "active" : ""}">Linear</button>
-            </div>
-          </div>
-
-          <div class="slider-row">
-            <div class="slider-head">
-              <label for="slider-ir">IR Subtraction</label>
-              <span id="val-ir" class="val">${s.irSubtractWeight.toFixed(3)}</span>
-            </div>
-            <input id="slider-ir" type="range" min="0" max="0.75" step="0.025" value="${s.irSubtractWeight}" />
-          </div>
-        </section>
-
-        <!-- Telemetry -->
-        <section class="card stack-sm">
-          <h3>Instrument Telemetry</h3>
+        <!-- Telemetry (promoted above advanced optics folds) -->
+        <section class="panel-section">
+          <h3>Instrument telemetry</h3>
           <div class="telemetry-grid">
-            <div class="kpi-tile" data-spec="tof"><span class="k">ToF Distance</span><span id="kpi-tof" class="v">—</span></div>
-            <div class="kpi-tile" data-spec="seal"><span class="k">Skin Seal</span><span id="kpi-seal" class="v">—</span></div>
-            <div class="kpi-tile" data-spec="thermal"><span class="k">LED Temp</span><span id="kpi-temp" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="tof"><span class="k">ToF distance</span><span id="kpi-tof" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="seal"><span class="k">Skin seal</span><span id="kpi-seal" class="v">—</span></div>
+            <div class="kpi-tile" data-spec="thermal"><span class="k">LED temp</span><span id="kpi-temp" class="v">—</span></div>
             <div class="kpi-tile"><span class="k">Battery</span><span id="kpi-batt" class="v">—</span></div>
             <div class="kpi-tile" data-spec="hydration"><span class="k">Hydration</span><span id="kpi-hyd" class="v">—</span></div>
             <div class="kpi-tile"><span class="k">Transport</span><span id="kpi-xport" class="v">—</span></div>
           </div>
         </section>
+
+        <!-- Collapsible: Guided Re-Scan -->
+        <details class="inspector-fold" ${s.guidanceEnabled ? "open" : ""}>
+          <summary>
+            <span>Guided re-scan</span>
+            <span class="fold-chevron">${icon("chevronDown", 16)}</span>
+          </summary>
+          <div class="fold-body">
+            <label class="checkbox-row">
+              <span>Compare with previous scan</span>
+              <input id="chk-guidance-en" type="checkbox" ${s.guidanceEnabled ? "checked" : ""} ${!tauri || s.guidanceBusy ? "disabled" : ""} />
+            </label>
+            ${
+              s.guidanceEnabled
+                ? `
+              <div class="guidance-ref-list">
+                ${
+                  s.guidanceCandidates.length === 0
+                    ? `<div class="muted-sm">No saved scans in ${escapeHtml(state.capturesDir)}</div>`
+                    : s.guidanceCandidates
+                        .slice(0, 10)
+                        .map(
+                          (c, idx) => `
+                  <label class="checkbox-row guidance-ref-item">
+                    <span class="mono">${escapeHtml(c.filename)}${idx === 0 ? " (latest)" : ""}</span>
+                    <input type="radio" name="guidance-ref" data-guide-ref="${escapeHtml(c.path)}" ${s.guidanceSelectedPaths[0] === c.path ? "checked" : ""} />
+                  </label>
+                `
+                        )
+                        .join("")
+                }
+              </div>
+              <div class="slider-row">
+                <div class="slider-head">
+                  <label for="slider-ghost-opacity">Ghost opacity</label>
+                  <span id="val-ghost-opacity" class="val">${Math.round(s.guidanceOpacity * 100)}%</span>
+                </div>
+                <input id="slider-ghost-opacity" type="range" min="0" max="0.6" step="0.05" value="${s.guidanceOpacity}" />
+              </div>
+              <label class="checkbox-row">
+                <span>Landmark point cloud</span>
+                <input id="chk-guidance-landmarks" type="checkbox" ${s.guidanceShowLandmarks ? "checked" : ""} />
+              </label>
+              <label class="checkbox-row">
+                <span>Auto-capture when locked</span>
+                <input id="chk-guidance-autocap" type="checkbox" ${s.guidanceAutoCapture ? "checked" : ""} />
+              </label>
+            `
+                : `<div class="muted-sm">${tauri ? "SE(2) area matcher aligned to your latest scan" : "Available in Tauri desktop and mobile"}</div>`
+            }
+          </div>
+        </details>
+
+        <!-- Collapsible: Optics & Stream -->
+        <details class="inspector-fold">
+          <summary>
+            <span>Optics &amp; stream</span>
+            <span class="fold-chevron">${icon("chevronDown", 16)}</span>
+          </summary>
+          <div class="fold-body">
+            <label class="checkbox-row">
+              <span>Stream live preview</span>
+              <input id="chk-preview-en" type="checkbox" ${s.previewEnabled ? "checked" : ""} ${!connected ? "disabled" : ""} />
+            </label>
+
+            <div class="control-group">
+              <span class="micro-label">Resolution</span>
+              <div class="segmented">
+                <button data-res="${PREVIEW_RES_AUTO}" class="${s.previewRes === PREVIEW_RES_AUTO ? "active" : ""}" ${!connected ? "disabled" : ""}>Auto</button>
+                <button data-res="${PREVIEW_RES_FULL_1120}" class="${s.previewRes === PREVIEW_RES_FULL_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>1120</button>
+                <button data-res="${PREVIEW_RES_BINNED_272}" class="${s.previewRes === PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>272</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span id="label-light-mode" class="micro-label">Illumination · ${lightModeLabel(s.lightMode)}</span>
+              <div class="segmented">
+                <button data-light="${LIGHT_MODE_WHITE_PAR}" class="${s.lightMode === LIGHT_MODE_WHITE_PAR ? "active" : ""}" ${!connected ? "disabled" : ""}>Par</button>
+                <button data-light="${LIGHT_MODE_WHITE_XPOL}" class="${s.lightMode === LIGHT_MODE_WHITE_XPOL ? "active" : ""}" ${!connected ? "disabled" : ""}>X-Pol</button>
+                <button data-light="${LIGHT_MODE_WHITE_ALL}" class="${s.lightMode === LIGHT_MODE_WHITE_ALL ? "active" : ""}" ${!connected ? "disabled" : ""}>All</button>
+                <button data-light="${LIGHT_MODE_OFF}" class="${s.lightMode === LIGHT_MODE_OFF ? "active" : ""}" ${!connected ? "disabled" : ""}>Off</button>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="slider-quality">JPEG quality</label>
+                <span id="val-quality" class="val">${s.jpegQuality}</span>
+              </div>
+              <input id="slider-quality" type="range" min="40" max="90" step="5" value="${s.jpegQuality}" ${!connected ? "disabled" : ""} />
+            </div>
+
+            <div id="stream-res-status" class="muted-sm"></div>
+          </div>
+        </details>
+
+        <!-- Collapsible: Strategy B Demosaic -->
+        <details class="inspector-fold">
+          <summary>
+            <span>RGB-IR demosaic</span>
+            <span class="fold-chevron">${icon("chevronDown", 16)}</span>
+          </summary>
+          <div class="fold-body">
+            <div class="control-group">
+              <span class="micro-label">Engine</span>
+              <div class="segmented">
+                <button data-engine="gpu" class="${!s.demosaicInRust ? "active" : ""}" ${!tauri || connecting ? "disabled" : ""}>WebGL2 GPU</button>
+                <button data-engine="rust" class="${s.demosaicInRust ? "active" : ""}" ${!tauri || connecting ? "disabled" : ""}>Rust CPU</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="micro-label">Gamma curve</span>
+              <div class="segmented">
+                <button data-gamma="sqrt" class="${s.gammaMode === "sqrt" ? "active" : ""}">Sqrt</button>
+                <button data-gamma="srgb" class="${s.gammaMode === "srgb" ? "active" : ""}">sRGB</button>
+                <button data-gamma="linear" class="${s.gammaMode === "linear" ? "active" : ""}">Linear</button>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <label for="slider-ir">IR subtraction</label>
+                <span id="val-ir" class="val">${s.irSubtractWeight.toFixed(3)}</span>
+              </div>
+              <input id="slider-ir" type="range" min="0" max="0.75" step="0.025" value="${s.irSubtractWeight}" />
+            </div>
+
+            <div id="demosaic-status-note" class="muted-sm"></div>
+          </div>
+        </details>
       </aside>
     </div>
   `;
@@ -2255,17 +2374,27 @@ function renderScanView(): string {
 function renderAuthView(): string {
   const caps = state.capabilities;
   return `
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Endpoint &amp; account</span>
+        <h1>Server</h1>
+      </div>
+      <span class="tag ${state.profile.localOnlyMode ? "" : state.profile.authenticated ? "ok" : "cobalt"}">
+        ${state.profile.localOnlyMode ? "Offline mode" : state.profile.authenticated ? "Signed in" : "Not signed in"}
+      </span>
+    </div>
+
     <div class="grid-2">
       <section class="card">
-        <h2>Server Connection</h2>
+        <h2>Server connection</h2>
         <p class="subtitle">
-          Connect to Loupe Cloud, point to your own self-hosted <code>loupe-server</code>, or stay 100% offline.
+          Use Loupe Cloud, a self-hosted <code>loupe-server</code>, or work fully offline.
         </p>
 
-        <div class="toggle-box" style="margin-bottom: 14px;">
+        <div class="toggle-strip">
           <div>
-            <strong>Offline / Local-Only Mode</strong>
-            <div class="muted">Desktop only — capture, verify, and process locally with zero server.</div>
+            <strong>Offline / local-only mode</strong>
+            <div class="muted-sm">Capture, verify, and analyze locally with zero server calls</div>
           </div>
           <input id="offline-toggle" type="checkbox" ${state.profile.localOnlyMode ? "checked" : ""} />
         </div>
@@ -2281,15 +2410,15 @@ function renderAuthView(): string {
           />
         </div>
 
-        <div class="row" style="margin-bottom: 12px;">
+        <div class="row mb-md">
           <button id="discover-btn" class="btn" ${state.profile.localOnlyMode ? "disabled" : ""}>
-            Discover Capabilities
+            ${icon("refresh", 16)}<span>Discover</span>
           </button>
           <button id="preset-cloud" class="btn secondary" ${state.profile.localOnlyMode ? "disabled" : ""}>
             Loupe Cloud
           </button>
           <button id="preset-local" class="btn secondary" ${state.profile.localOnlyMode ? "disabled" : ""}>
-            Self-Hosted Local
+            Localhost
           </button>
         </div>
 
@@ -2299,12 +2428,12 @@ function renderAuthView(): string {
         ${
           caps && !state.profile.localOnlyMode
             ? `
-          <div class="kv-grid" style="margin-top: 14px;">
-            <div><span class="k">Server Version</span><span class="v">${escapeHtml(caps.server_version)}</span></div>
+          <div class="kv-grid mt-lg">
+            <div><span class="k">Server version</span><span class="v">${escapeHtml(caps.server_version)}</span></div>
             <div><span class="k">loupe-core</span><span class="v">${escapeHtml(caps.loupe_core_version)}</span></div>
-            <div><span class="k">Storage Mode</span><span class="v">${escapeHtml(caps.storage_mode)}</span></div>
-            <div><span class="k">AI Feedback</span><span class="v">${caps.ai_feedback_enabled ? "Enabled" : "Disabled"}</span></div>
-            <div><span class="k">Registration</span><span class="v">${caps.registration_open ? "Open" : "Invite Only"}</span></div>
+            <div><span class="k">Storage</span><span class="v">${escapeHtml(caps.storage_mode)}</span></div>
+            <div><span class="k">AI feedback</span><span class="v">${caps.ai_feedback_enabled ? "Enabled" : "Disabled"}</span></div>
+            <div><span class="k">Registration</span><span class="v">${caps.registration_open ? "Open" : "Invite only"}</span></div>
           </div>
         `
             : ""
@@ -2314,28 +2443,28 @@ function renderAuthView(): string {
       <section class="card">
         <h2>${
           state.authMode === "register"
-            ? "Create Account"
+            ? "Create account"
             : state.authMode === "forgot"
-              ? "Reset Password"
-              : "Account Sign In"
+              ? "Reset password"
+              : "Account sign in"
         }</h2>
         <p class="subtitle">
           ${
             state.profile.localOnlyMode
-              ? "Offline Local-Only Mode is active. No account is required."
+              ? "Local-only mode is active — no account required"
               : state.authMode === "forgot"
-                ? `Enter your account email and ${escapeHtml(state.profile.serverUrl)} will send a single-use reset link.`
-                : `Authenticating against ${escapeHtml(state.profile.serverUrl)}`
+                ? `Send a single-use reset link from ${escapeHtml(state.profile.serverUrl)}`
+                : `Endpoint: ${escapeHtml(state.profile.serverUrl)}`
           }
         </p>
 
         ${
           !state.profile.authenticated && !state.profile.localOnlyMode
             ? `
-          <div class="row" style="margin-bottom: 12px; flex-wrap: wrap;">
-            <button type="button" id="auth-mode-login" class="btn compact ${state.authMode === "login" ? "" : "secondary"}">Sign In</button>
-            <button type="button" id="auth-mode-register" class="btn compact ${state.authMode === "register" ? "" : "secondary"}">Create Account</button>
-            <button type="button" id="auth-mode-forgot" class="btn compact ${state.authMode === "forgot" ? "" : "secondary"}">Forgot Password?</button>
+          <div class="segmented mb-md">
+            <button type="button" id="auth-mode-login" class="${state.authMode === "login" ? "active" : ""}">Sign in</button>
+            <button type="button" id="auth-mode-register" class="${state.authMode === "register" ? "active" : ""}">Create account</button>
+            <button type="button" id="auth-mode-forgot" class="${state.authMode === "forgot" ? "active" : ""}">Reset</button>
           </div>
         `
             : ""
@@ -2346,11 +2475,11 @@ function renderAuthView(): string {
             state.authMode === "register" && !state.profile.authenticated
               ? `
             <div class="field">
-              <label for="display-name-input">Display Name (optional)</label>
+              <label for="display-name-input">Display name (optional)</label>
               <input
                 id="display-name-input"
                 type="text"
-                placeholder="Dr. Ada Lovelace"
+                placeholder="Your name"
                 ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
               />
             </div>
@@ -2363,7 +2492,7 @@ function renderAuthView(): string {
               id="email-input"
               type="email"
               value="${escapeHtml(state.profile.email ?? "")}"
-              placeholder="researcher@example.com"
+              placeholder="name@domain.com"
               ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
               required
             />
@@ -2376,7 +2505,7 @@ function renderAuthView(): string {
             <input
               id="password-input"
               type="password"
-              placeholder="••••••••••••"
+              placeholder="••••••••"
               minlength="8"
               ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
               required
@@ -2389,29 +2518,29 @@ function renderAuthView(): string {
             <button type="submit" class="btn" ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}>
               ${
                 state.authBusy
-                  ? "Working..."
+                  ? "Working…"
                   : state.authMode === "forgot"
-                    ? "Send Reset Link"
+                    ? "Send reset link"
                     : state.authMode === "register"
-                      ? "Create Account"
+                      ? "Create account"
                       : state.profile.authenticated
-                        ? "Re-Authenticate"
-                        : "Sign In"
+                        ? "Re-authenticate"
+                        : "Sign in"
               }
             </button>
             ${
               state.profile.authenticated
-                ? `<button type="button" id="signout-btn" class="btn secondary">Sign Out</button>`
+                ? `<button type="button" id="signout-btn" class="btn secondary">${icon("logout", 16)}<span>Sign out</span></button>`
                 : ""
             }
           </div>
         </form>
 
-        ${state.authNotice ? `<div class="alert ok" style="margin-top: 12px;">${escapeHtml(state.authNotice)}</div>` : ""}
-        ${state.authError ? `<div class="alert err" style="margin-top: 12px;">${escapeHtml(state.authError)}</div>` : ""}
+        ${state.authNotice ? `<div class="alert ok mt-md">${escapeHtml(state.authNotice)}</div>` : ""}
+        ${state.authError ? `<div class="alert err mt-md">${escapeHtml(state.authError)}</div>` : ""}
         ${
           state.profile.authenticated
-            ? `<div class="alert ok" style="margin-top: 12px;">
+            ? `<div class="alert ok mt-md">
                 Signed in as <strong>${escapeHtml(state.authUser?.email ?? state.profile.email ?? "")}</strong>
                 ${state.authUser ? ` · ${escapeHtml(state.authUser.role)} (${escapeHtml(state.authUser.subscription_tier)})` : ""}
               </div>`
@@ -2427,15 +2556,14 @@ function renderDevicesView(): string {
   return `
     <div class="section-head">
       <div>
-        <span class="eyebrow">Hardware Registry · PKA Challenge-Response</span>
-        <h1>Linked Instruments</h1>
+        <span class="eyebrow">Hardware registry · LOUPE_AUTH_V1</span>
+        <h1>Linked instruments</h1>
       </div>
       <div class="row">
-        <span class="tag cobalt">1:N Account Binding</span>
         ${
           state.profile.authenticated && !state.profile.localOnlyMode
             ? `<button id="refresh-cloud-devices-btn" class="btn secondary compact" type="button" ${state.cloudDevicesLoading ? "disabled" : ""}>
-                ${state.cloudDevicesLoading ? "Refreshing..." : "Refresh"}
+                ${icon("refresh", 14)}<span>${state.cloudDevicesLoading ? "Refreshing…" : "Refresh"}</span>
               </button>`
             : ""
         }
@@ -2445,26 +2573,26 @@ function renderDevicesView(): string {
     ${
       localConnected
         ? `
-      <section class="card" style="margin-bottom: 14px;">
+      <section class="card">
         <div class="item-header">
           <div>
-            <strong>Connected Local Instrument</strong>
-            <div class="mono muted">${escapeHtml(localConnected.serial)} · fw v${escapeHtml(localConnected.fw_ver)}</div>
+            <strong>Connected local instrument</strong>
+            <div class="mono muted-sm">${escapeHtml(localConnected.serial)} · fw v${escapeHtml(localConnected.fw_ver)}</div>
           </div>
-          <span class="tag ok">${state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} Live</span>
+          <span class="tag ok">${state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} live</span>
         </div>
         ${
           state.profile.authenticated && !state.profile.localOnlyMode
             ? `
-          <div class="row" style="margin-top: 12px; flex-wrap: wrap;">
-            <input id="claim-nickname-input" type="text" placeholder="Optional nickname (e.g. Home Loupe)" value="${escapeHtml(state.claimNickname)}" style="flex: 1; min-width: 180px;" />
-            <button id="claim-connected-device-btn" class="btn primary compact" type="button" ${state.claimingDevice ? "disabled" : ""}>
-              ${state.claimingDevice ? "Claiming..." : "Claim Connected Loupe"}
+          <div class="row-stretch mt-md">
+            <input id="claim-nickname-input" type="text" class="flex-1" placeholder="Nickname (optional)" value="${escapeHtml(state.claimNickname)}" />
+            <button id="claim-connected-device-btn" class="btn compact" type="button" ${state.claimingDevice ? "disabled" : ""}>
+              ${icon("link", 14)}<span>${state.claimingDevice ? "Claiming…" : "Claim instrument"}</span>
             </button>
           </div>
-          ${state.claimStatus ? `<div class="alert ok" style="margin-top: 10px;">${escapeHtml(state.claimStatus)}</div>` : ""}
+          ${state.claimStatus ? `<div class="alert ok mt-md">${escapeHtml(state.claimStatus)}</div>` : ""}
         `
-            : `<p class="muted" style="margin-top: 10px;">Sign in on the <strong>Server</strong> tab to claim this instrument via live <code>LOUPE_AUTH_V1</code> challenge-response.</p>`
+            : `<p class="muted mt-md">Sign in on the <strong>Server</strong> tab to claim this instrument via <code>LOUPE_AUTH_V1</code>.</p>`
         }
       </section>
     `
@@ -2472,13 +2600,13 @@ function renderDevicesView(): string {
     }
 
     <section class="card">
-      <h3>Cloud-Claimed Instruments</h3>
-      ${state.cloudDevicesError ? `<div class="alert err" style="margin-bottom: 12px;">${escapeHtml(state.cloudDevicesError)}</div>` : ""}
+      <h3>Account instruments</h3>
+      ${state.cloudDevicesError ? `<div class="alert err mb-md">${escapeHtml(state.cloudDevicesError)}</div>` : ""}
       ${
         !state.profile.authenticated || state.profile.localOnlyMode
-          ? `<p class="muted">Sign in on the <strong>Server</strong> tab to list and manage devices linked to your Loupe server.</p>`
+          ? `<p class="muted">Sign in on the <strong>Server</strong> tab to view devices linked to your account.</p>`
           : state.cloudDevices.length === 0
-            ? `<p class="muted">${state.cloudDevicesLoading ? "Loading devices..." : "No devices are currently claimed to this account."}</p>`
+            ? `<p class="muted">${state.cloudDevicesLoading ? "Loading devices…" : "No instruments claimed to this account"}</p>`
             : `
         <div class="ledger">
           ${state.cloudDevices
@@ -2488,7 +2616,7 @@ function renderDevicesView(): string {
                   <div class="item-header">
                     <div>
                       <strong>${escapeHtml(d.nickname ?? d.serial_number)}</strong>
-                      <div class="mono muted">${escapeHtml(d.serial_number)}</div>
+                      <div class="mono muted-sm">${escapeHtml(d.serial_number)}</div>
                     </div>
                     <div class="row">
                       <span class="tag ${d.qc_passed ? "ok" : "warn"}">${escapeHtml(d.lifecycle_status)}</span>
@@ -2496,14 +2624,14 @@ function renderDevicesView(): string {
                   </div>
 
                   <div class="kv-grid">
-                    <div><span class="k">Hardware Rev</span><span class="v">${escapeHtml(d.hw_rev)}</span></div>
+                    <div><span class="k">Hardware rev</span><span class="v">${escapeHtml(d.hw_rev)}</span></div>
                     <div><span class="k">Firmware</span><span class="v">${escapeHtml(d.firmware_version ?? "—")}</span></div>
                     <div><span class="k">LCAL SHA-256</span><span class="v">${escapeHtml(d.lcal_sha256.slice(0, 16))}…</span></div>
                     <div><span class="k">Counter</span><span class="v">#${d.last_counter}</span></div>
                   </div>
 
                   <div class="row">
-                    <button class="btn danger compact" data-unlink-cloud-device="${escapeHtml(d.id)}">Unlink Instrument</button>
+                    <button class="btn danger compact" data-unlink-cloud-device="${escapeHtml(d.id)}">${icon("unlink", 14)}<span>Unlink</span></button>
                   </div>
                 </div>
               `;
@@ -2517,12 +2645,13 @@ function renderDevicesView(): string {
 }
 
 function renderTrendAndExportsCard(): string {
+  /* Official 6-biomarker spectral palette from BRAND_GUIDELINES.md §3 */
   const seriesMeta: Array<{ key: keyof AnalysisHistoryPoint["scores"]; label: string; color: string }> = [
-    { key: "pigmentation", label: "Pigmentation", color: "#c26d3a" },
-    { key: "redness", label: "Redness", color: "#d14b4b" },
-    { key: "texture_pores", label: "Texture & Pores", color: "#3d7a80" },
-    { key: "fluorescence", label: "Fluorescence", color: "#6d59c9" },
-    { key: "shine", label: "Shine", color: "#b58b1f" },
+    { key: "pigmentation", label: "Pigmentation", color: "#C88A3B" },
+    { key: "redness", label: "Redness", color: "#C85A4A" },
+    { key: "texture_pores", label: "Texture & pores", color: "#4D5B6B" },
+    { key: "fluorescence", label: "405 nm fluorescence", color: "#6E56CF" },
+    { key: "shine", label: "Surface shine", color: "#2E7D9B" },
   ];
 
   const nowMs = Date.now();
@@ -2535,12 +2664,12 @@ function renderTrendAndExportsCard(): string {
     })
     .sort((a, b) => Date.parse(a.timestamp_utc) - Date.parse(b.timestamp_utc));
 
-  const w = 640;
-  const h = 180;
-  const padL = 34;
-  const padR = 14;
-  const padT = 14;
-  const padB = 26;
+  const w = 720;
+  const h = 220;
+  const padL = 36;
+  const padR = 16;
+  const padT = 16;
+  const padB = 28;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
@@ -2548,8 +2677,8 @@ function renderTrendAndExportsCard(): string {
     .map((val) => {
       const y = padT + plotH - (val / 100) * plotH;
       return `
-        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.12" />
-        <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${val}</text>
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.10" />
+        <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="11" font-family="IBM Plex Mono, monospace" fill="currentColor" fill-opacity="0.55">${val}</text>
       `;
     })
     .join("");
@@ -2576,7 +2705,7 @@ function renderTrendAndExportsCard(): string {
             const dots = coords
               .map(
                 (c) =>
-                  `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.2" fill="${s.color}" />`
+                  `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3" fill="${s.color}" />`
               )
               .join("");
             return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" />${dots}`;
@@ -2591,13 +2720,13 @@ function renderTrendAndExportsCard(): string {
   ];
 
   return `
-    <section class="card" style="margin-bottom: 14px;">
-      <div class="item-header" style="margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
+    <section class="card">
+      <div class="item-header mb-md">
         <div>
-          <h3>Longitudinal Appearance Trends</h3>
-          <div class="muted" style="font-size: 12px;">Cosmetic appearance scores (0–100) across local analyses</div>
+          <h2>Longitudinal trends</h2>
+          <div class="muted-sm">Biomarker appearance indices (0–100) across local analyses</div>
         </div>
-        <div class="row" style="flex-wrap: wrap;">
+        <div class="row">
           <div class="segmented" role="tablist" aria-label="Trend time range">
             ${ranges
               .map(
@@ -2608,22 +2737,22 @@ function renderTrendAndExportsCard(): string {
               )
               .join("")}
           </div>
-          <button id="export-csv-btn" class="btn secondary compact" type="button">Export CSV</button>
-          <button id="export-html-btn" class="btn secondary compact" type="button">Export Report</button>
+          <button id="export-csv-btn" class="btn secondary compact" type="button">${icon("download", 14)}<span>CSV</span></button>
+          <button id="export-html-btn" class="btn secondary compact" type="button">${icon("download", 14)}<span>Report</span></button>
         </div>
       </div>
 
-      ${state.exportStatus ? `<div class="alert ok" style="margin-bottom: 10px;">${escapeHtml(state.exportStatus)}</div>` : ""}
+      ${state.exportStatus ? `<div class="alert ok mb-md">${escapeHtml(state.exportStatus)}</div>` : ""}
 
       <div class="trend-chart-wrap">
         ${
           pts.length === 0
-            ? `<p class="muted" style="padding: 18px 0; text-align: center;">Run one or more local 12-frame analyses to populate cosmetic trend points.</p>`
-            : `<svg class="trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Cosmetic appearance score trends">
+            ? `<p class="empty-state">Run one or more local 12-frame analyses to plot longitudinal curves</p>`
+            : `<svg class="trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biomarker trend chart">
                 ${gridLines}
                 ${polylines}
-                <text x="${padL}" y="${h - 6}" font-size="10" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[0].timestamp_utc.slice(0, 10))}</text>
-                <text x="${w - padR}" y="${h - 6}" text-anchor="end" font-size="10" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[pts.length - 1].timestamp_utc.slice(0, 10))}</text>
+                <text x="${padL}" y="${h - 6}" font-size="11" font-family="IBM Plex Mono, monospace" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[0].timestamp_utc.slice(0, 10))}</text>
+                <text x="${w - padR}" y="${h - 6}" text-anchor="end" font-size="11" font-family="IBM Plex Mono, monospace" fill="currentColor" fill-opacity="0.55">${escapeHtml(pts[pts.length - 1].timestamp_utc.slice(0, 10))}</text>
               </svg>`
         }
       </div>
@@ -2649,26 +2778,26 @@ function renderTrendAndExportsCard(): string {
 
 function renderAiInsightsCard(): string {
   return `
-    <section class="card" style="margin-bottom: 14px;">
-      <div class="item-header" style="margin-bottom: 8px;">
+    <section class="card">
+      <div class="item-header mb-md">
         <div>
-          <h3>Cosmetic AI Insights (Stateless)</h3>
-          <div class="muted" style="font-size: 12px;">Sends numeric metrics only — never raw images. Cosmetic appearance guidance only.</div>
+          <h3>Stateless cosmetic insights</h3>
+          <div class="muted-sm">Sends numeric metrics only — never raw skin imagery</div>
         </div>
         <button id="ai-feedback-btn" class="btn secondary compact" type="button" ${state.aiBusy ? "disabled" : ""}>
-          ${state.aiBusy ? "Generating..." : "Generate Insights"}
+          ${icon("activity", 14)}<span>${state.aiBusy ? "Generating…" : "Generate"}</span>
         </button>
       </div>
-      <div class="row" style="gap: 8px; flex-wrap: wrap;">
-        <input id="ai-question-input" type="text" placeholder="Optional question (e.g. Focus on evenness & redness)" value="${escapeHtml(state.aiQuestion)}" style="flex: 2; min-width: 220px;" />
-        <input id="ai-byo-key-input" type="password" placeholder="Optional BYO X-AI-Api-Key (session only)" value="${escapeHtml(state.aiByoKey)}" style="flex: 1; min-width: 180px;" />
+      <div class="row-stretch">
+        <input id="ai-question-input" type="text" class="flex-2" placeholder="Focus question (optional)" value="${escapeHtml(state.aiQuestion)}" />
+        <input id="ai-byo-key-input" type="password" class="flex-1" placeholder="Session API key (optional)" value="${escapeHtml(state.aiByoKey)}" />
       </div>
-      ${state.aiError ? `<div class="alert err" style="margin-top: 10px;">${escapeHtml(state.aiError)}</div>` : ""}
+      ${state.aiError ? `<div class="alert err mt-md">${escapeHtml(state.aiError)}</div>` : ""}
       ${
         state.aiFeedback
-          ? `<div class="alert ok" style="margin-top: 10px;">
-              <div style="white-space: pre-wrap;">${escapeHtml(state.aiFeedback.summary)}</div>
-              <div class="muted" style="margin-top: 6px; font-size: 11.5px;">${escapeHtml(state.aiFeedback.model)} · ${escapeHtml(state.aiFeedback.disclaimer)}</div>
+          ? `<div class="alert ok mt-md">
+              <div class="pre-wrap">${escapeHtml(state.aiFeedback.summary)}</div>
+              <div class="muted-sm mt-sm">${escapeHtml(state.aiFeedback.model)} · ${escapeHtml(state.aiFeedback.disclaimer)}</div>
             </div>`
           : ""
       }
@@ -2679,11 +2808,11 @@ function renderAiInsightsCard(): string {
 function renderUploadQueueCard(): string {
   const pendingCount = state.uploadQueue.filter((i) => i.status !== "completed").length;
   return `
-    <section class="card" style="margin-bottom: 14px;">
-      <div class="item-header" style="margin-bottom: 8px;">
+    <section class="card">
+      <div class="item-header mb-md">
         <div>
-          <h3>Offline Upload Queue</h3>
-          <div class="muted" style="font-size: 12px;">Persistent retry queue with exponential backoff for queued <code>.loupe</code> archives</div>
+          <h3>Offline upload queue</h3>
+          <div class="muted-sm">Automatic retry queue for <code>.loupe</code> archives</div>
         </div>
         <div class="row">
           <span class="tag ${pendingCount > 0 ? "warn" : "ok"}">${pendingCount} pending</span>
@@ -2691,13 +2820,13 @@ function renderUploadQueueCard(): string {
             state.uploadQueueBusy || !state.profile.authenticated || state.profile.localOnlyMode
               ? "disabled"
               : ""
-          }>${state.uploadQueueBusy ? "Syncing..." : "Sync Now"}</button>
+          }>${icon("upload", 14)}<span>${state.uploadQueueBusy ? "Syncing…" : "Sync now"}</span></button>
         </div>
       </div>
-      ${state.uploadQueueError ? `<div class="alert err" style="margin-bottom: 8px;">${escapeHtml(state.uploadQueueError)}</div>` : ""}
+      ${state.uploadQueueError ? `<div class="alert err mb-sm">${escapeHtml(state.uploadQueueError)}</div>` : ""}
       ${
         state.uploadQueue.length === 0
-          ? `<p class="muted">No archives queued. Failed uploads in desktop/mobile mode are added automatically.</p>`
+          ? `<p class="muted">No archives queued</p>`
           : `
         <div class="ledger">
           ${state.uploadQueue
@@ -2707,7 +2836,7 @@ function renderUploadQueueCard(): string {
               <div class="item-header">
                 <div>
                   <strong class="mono">${escapeHtml(item.local_path.split(/[\\/]/).pop() ?? item.local_path)}</strong>
-                  <div class="muted">Attempts: ${item.attempts}${item.last_error ? ` · ${escapeHtml(item.last_error)}` : ""}</div>
+                  <div class="muted-sm">Attempts: ${item.attempts}${item.last_error ? ` · ${escapeHtml(item.last_error)}` : ""}</div>
                 </div>
                 <div class="row">
                   <span class="tag ${
@@ -2717,7 +2846,7 @@ function renderUploadQueueCard(): string {
                         ? "err"
                         : "warn"
                   }">${escapeHtml(item.status)}</span>
-                  <button class="btn secondary compact" type="button" data-remove-queue-item="${escapeHtml(item.id)}">Remove</button>
+                  <button class="btn secondary compact" type="button" data-remove-queue-item="${escapeHtml(item.id)}">${icon("trash", 14)}<span>Remove</span></button>
                 </div>
               </div>
             </div>
@@ -2731,253 +2860,256 @@ function renderUploadQueueCard(): string {
   `;
 }
 
-function renderCapturesView(): string {
-  const canCloud = state.profile.authenticated && !state.profile.localOnlyMode;
+function renderCapturesArchiveSubView(canCloud: boolean): string {
   return `
-    <div class="section-head">
-      <div>
-        <span class="eyebrow">Proof-of-Skincare · Cryptographic Provenance</span>
-        <h1>Capture Archive</h1>
-      </div>
-      <div class="row">
-        <button id="refresh-captures-btn" class="btn secondary compact" type="button">Rescan Local</button>
+    <section class="panel-stack">
+      <div class="panel-section">
+        <h3>Offline .loupe verification</h3>
+        <div class="row-stretch">
+          <input
+            id="verify-path-input"
+            type="text"
+            class="flex-1"
+            value="${escapeHtml(state.verifyPathInput)}"
+            placeholder="/path/to/capture.loupe"
+          />
+          <button id="verify-archive-btn" class="btn" type="button">${icon("verify", 16)}<span>Verify</span></button>
+        </div>
         ${
-          canCloud
-            ? `<button id="refresh-cloud-captures-btn" class="btn secondary compact" type="button" ${state.cloudCapturesLoading ? "disabled" : ""}>Refresh Cloud</button>`
+          state.verifyResult
+            ? `<div class="alert ok">
+                Verified <strong>${escapeHtml(state.verifyResult.device_serial)}</strong> · counter #${state.verifyResult.capture_counter} · ${state.verifyResult.frame_count}f · CA ${escapeHtml(
+                  state.verifyResult.ca_key_id
+                )}
+              </div>`
             : ""
         }
-      </div>
-    </div>
-
-    <section class="card">
-      <h3>Offline .loupe Verification</h3>
-      <p class="subtitle">
-        Runs 3-step cryptographic verification locally in Rust (<code>loupe-client-core</code>) with zero cloud calls.
-      </p>
-
-      <div class="row" style="margin-bottom: 10px;">
-        <input
-          id="verify-path-input"
-          type="text"
-          style="flex: 1; min-width: 220px;"
-          value="${escapeHtml(state.verifyPathInput)}"
-          placeholder="/path/to/capture_20261223T101500Z_000042.loupe"
-        />
-        <button id="verify-archive-btn" class="btn" type="button">Verify</button>
+        ${state.verifyError ? `<div class="alert err">${escapeHtml(state.verifyError)}</div>` : ""}
       </div>
 
       ${
-        state.verifyResult
-          ? `<div class="alert ok">
-              Verified <strong>${escapeHtml(state.verifyResult.device_serial)}</strong>
-              (counter #${state.verifyResult.capture_counter}, ${state.verifyResult.frame_count} frames, CA: ${escapeHtml(
-                state.verifyResult.ca_key_id
-              )})
-            </div>`
+        canCloud
+          ? `
+        <div class="panel-section">
+          <h3>Body site tagging</h3>
+          <div class="row-stretch">
+            <select id="body-site-select" class="flex-1">
+              <option value="">No body site selected</option>
+              ${state.bodySites
+                .map(
+                  (s) =>
+                    `<option value="${escapeHtml(s.id)}" ${s.id === state.selectedBodySiteId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
+                )
+                .join("")}
+            </select>
+            <input id="new-body-site-input" type="text" class="flex-1" placeholder="New site (e.g. Left cheek)" />
+            <button id="create-body-site-btn" class="btn secondary compact" type="button">${icon("plus", 14)}<span>Add site</span></button>
+          </div>
+          ${state.cloudCapturesError ? `<div class="alert err">${escapeHtml(state.cloudCapturesError)}</div>` : ""}
+        </div>
+      `
           : ""
       }
-      ${state.verifyError ? `<div class="alert err">${escapeHtml(state.verifyError)}</div>` : ""}
     </section>
 
     ${
-      canCloud
+      state.frameGallery || state.frameGalleryBusy || state.frameGalleryError
         ? `
       <section class="card">
-        <h3>Body Site Tagging</h3>
-        <div class="row" style="margin-bottom: 10px;">
-          <select id="body-site-select" style="flex: 1; min-width: 180px;">
-            <option value="">No body site selected</option>
-            ${state.bodySites
-              .map(
-                (s) =>
-                  `<option value="${escapeHtml(s.id)}" ${s.id === state.selectedBodySiteId ? "selected" : ""}>${escapeHtml(s.label)}</option>`
-              )
-              .join("")}
-          </select>
-          <input id="new-body-site-input" type="text" style="flex: 1; min-width: 160px;" placeholder="New body site (e.g. Left Cheek)" />
-          <button id="create-body-site-btn" class="btn secondary compact" type="button">Add Site</button>
+        <div class="item-header mb-md">
+          <div>
+            <h3>Burst frame preview</h3>
+            <div class="muted-sm">Individual spectral frames from the selected capture</div>
+          </div>
+          ${
+            state.frameGallery
+              ? `<div class="row">
+                  <span class="tag ok">${state.frameGallery.frames.length}f · ${state.frameGallery.width}×${state.frameGallery.height} · ${state.frameGallery.elapsed_ms.toFixed(0)} ms</span>
+                  <button class="btn compact" type="button" data-analyze-local="${escapeHtml(state.frameGallery.source_path)}" ${state.localAnalysisBusy ? "disabled" : ""}>${icon("activity", 14)}<span>Analyze locally</span></button>
+                </div>`
+              : ""
+          }
         </div>
-        ${state.cloudCapturesError ? `<div class="alert err">${escapeHtml(state.cloudCapturesError)}</div>` : ""}
+
+        ${state.frameGalleryError ? `<div class="alert err">${escapeHtml(state.frameGalleryError)}</div>` : ""}
+        ${
+          state.frameGalleryBusy
+            ? `<p class="muted">Unpacking RAW10 burst frames…</p>`
+            : state.frameGallery
+              ? (() => {
+                  const gal = state.frameGallery;
+                  const activeFrame =
+                    gal.frames.find((f) => f.name === state.frameGalleryActive) ?? gal.frames[0];
+                  const activeUrl = activeFrame ? state.frameGalleryUrls[activeFrame.name] : undefined;
+                  return `
+                    <div class="burst-preview-stage">
+                      ${
+                        activeUrl
+                          ? `<img class="burst-preview-main" src="${activeUrl}" alt="${escapeHtml(activeFrame?.name ?? "Burst frame")}" />`
+                          : `<div class="muted">Preview image unavailable</div>`
+                      }
+                      ${
+                        activeFrame
+                          ? `<div class="burst-preview-caption mono">#${String(activeFrame.index).padStart(2, "0")} · ${escapeHtml(activeFrame.name)} · ${activeFrame.width}×${activeFrame.height}</div>`
+                          : ""
+                      }
+                    </div>
+                    <div class="burst-thumb-strip">
+                      ${gal.frames
+                        .map((f) => {
+                          const u = state.frameGalleryUrls[f.name];
+                          const isActive = f.name === state.frameGalleryActive;
+                          return `
+                            <button class="burst-thumb ${isActive ? "active" : ""}" type="button" data-gallery-frame="${escapeHtml(f.name)}">
+                              ${u ? `<img src="${u}" alt="${escapeHtml(f.name)}" />` : `<div class="burst-thumb-ph"></div>`}
+                              <span class="mono">${escapeHtml(f.name.replace(/^\d+_/, ""))}</span>
+                            </button>
+                          `;
+                        })
+                        .join("")}
+                    </div>
+                  `;
+                })()
+              : ""
+        }
       </section>
     `
         : ""
     }
 
-    <section class="card burst-preview-card">
-      <div class="item-header" style="margin-bottom: 10px;">
+    <section class="card">
+      <div class="item-header mb-md">
         <div>
-          <h3>Burst Frame Preview</h3>
-          <div class="muted">Click any burst capture below to inspect all individual spectral frames.</div>
+          <h3>Local archive ledger</h3>
+          <div class="muted-sm">Select a row to inspect spectral frames</div>
         </div>
-        ${
-          state.frameGallery
-            ? `<div class="row">
-                <span class="tag ok">${state.frameGallery.frames.length}f · ${state.frameGallery.width}×${state.frameGallery.height} · ${state.frameGallery.elapsed_ms.toFixed(0)} ms</span>
-                <button class="btn secondary compact" type="button" data-analyze-local="${escapeHtml(state.frameGallery.source_path)}" ${state.localAnalysisBusy ? "disabled" : ""}>Analyze Locally</button>
-              </div>`
-            : ""
-        }
+        <span class="mono muted-sm">${state.captures.length} ${state.captures.length === 1 ? "capture" : "captures"}</span>
       </div>
 
-      ${state.frameGalleryError ? `<div class="alert err">${escapeHtml(state.frameGalleryError)}</div>` : ""}
       ${
-        state.frameGalleryBusy
-          ? `<p class="muted">Unpacking RAW10 burst frames &amp; rendering previews…</p>`
-          : !state.frameGallery
-            ? `<p class="muted">${isTauriRuntime() ? "Select a capture in the Local Archive Ledger below to preview its images." : "Frame previews require the Tauri desktop/mobile runtime."}</p>`
-            : (() => {
-                const gal = state.frameGallery;
-                const activeFrame =
-                  gal.frames.find((f) => f.name === state.frameGalleryActive) ?? gal.frames[0];
-                const activeUrl = activeFrame ? state.frameGalleryUrls[activeFrame.name] : undefined;
-                return `
-                  <div class="burst-preview-stage">
-                    ${
-                      activeUrl
-                        ? `<img class="burst-preview-main" src="${activeUrl}" alt="${escapeHtml(activeFrame?.name ?? "Burst frame")}" />`
-                        : `<div class="muted">Preview image unavailable.</div>`
-                    }
-                    ${
-                      activeFrame
-                        ? `<div class="burst-preview-caption mono">#${String(activeFrame.index).padStart(2, "0")} · ${escapeHtml(activeFrame.name)} · ${activeFrame.width}×${activeFrame.height}</div>`
-                        : ""
-                    }
+        state.captures.length === 0
+          ? `<p class="empty-state">No local captures found</p>`
+          : `
+        <div class="ledger">
+          ${state.captures
+            .map((c) => {
+              const isRawBurst = c.filename.toLowerCase().endsWith(".bin");
+              const isSelected = state.selectedCapturePath === c.path;
+              const status = isRawBurst
+                ? `<span class="tag">Raw LPB1</span>`
+                : c.verified
+                  ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
+                  : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
+              const isUploading = state.uploadingPath === c.path;
+              return `
+                <div class="ledger-row selectable ${isSelected ? "selected" : ""}" data-preview-capture="${escapeHtml(c.path)}">
+                  <div class="item-header">
+                    <div>
+                      <strong class="mono">${escapeHtml(c.filename)}</strong>
+                      <div class="muted-sm">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)} · ${c.frame_count ?? 12}f</div>
+                    </div>
+                    <div class="row">
+                      ${status}
+                      ${
+                        isTauriRuntime()
+                          ? `<button class="btn secondary compact" type="button" data-preview-capture-btn="${escapeHtml(c.path)}" ${state.frameGalleryBusy ? "disabled" : ""}>${icon("preview", 14)}<span>Frames</span></button>`
+                          : ""
+                      }
+                      ${
+                        isTauriRuntime() && isRawBurst
+                          ? `<button class="btn secondary compact" type="button" data-package-burst="${escapeHtml(c.path)}">${icon("package", 14)}<span>Package</span></button>`
+                          : ""
+                      }
+                      ${
+                        isTauriRuntime()
+                          ? `<button class="btn ${canCloud && c.verified ? "secondary" : ""} compact" type="button" data-analyze-local="${escapeHtml(c.path)}" ${state.localAnalysisBusy ? "disabled" : ""}>${icon("activity", 14)}<span>Analyze</span></button>`
+                          : ""
+                      }
+                      ${
+                        canCloud && c.verified
+                          ? `<button class="btn compact" type="button" data-upload-capture="${escapeHtml(c.path)}" ${isUploading ? "disabled" : ""}>
+                              ${icon("upload", 14)}<span>${isUploading ? "Uploading…" : "Upload"}</span>
+                            </button>`
+                          : ""
+                      }
+                    </div>
                   </div>
-                  <div class="burst-thumb-strip">
-                    ${gal.frames
-                      .map((f) => {
-                        const u = state.frameGalleryUrls[f.name];
-                        const isActive = f.name === state.frameGalleryActive;
-                        return `
-                          <button class="burst-thumb ${isActive ? "active" : ""}" type="button" data-gallery-frame="${escapeHtml(f.name)}">
-                            ${u ? `<img src="${u}" alt="${escapeHtml(f.name)}" />` : `<div class="burst-thumb-ph"></div>`}
-                            <span class="mono">${escapeHtml(f.name.replace(/^\d+_/, ""))}</span>
-                          </button>
-                        `;
-                      })
-                      .join("")}
+
+                  <div class="verify-chain">
+                    <span class="verify-step ${c.verified ? "ok" : ""}">01 Ed25519 CA (${escapeHtml(c.ca_key_id ?? "loupe-factory-ca-v1")})</span>
+                    <span>·</span>
+                    <span class="verify-step ${c.verified ? "ok" : ""}">02 ECDSA P-256</span>
+                    <span>·</span>
+                    <span class="verify-step ${c.verified ? "ok" : "err"}">03 ${c.frame_count ?? 0}f SHA-256 + LCAL</span>
                   </div>
-                `;
-              })()
+
+                  ${
+                    c.verification_error
+                      ? `<div class="alert err">${escapeHtml(c.verification_error)}</div>`
+                      : ""
+                  }
+
+                  ${
+                    c.telemetry
+                      ? `
+                    <div class="kv-grid">
+                      <div><span class="k">Serial</span><span class="v">${escapeHtml(c.device_serial ?? "—")}</span></div>
+                      <div><span class="k">Counter</span><span class="v">#${c.capture_counter ?? "—"}</span></div>
+                      <div><span class="k">ToF distance</span><span class="v">${c.telemetry.tof_distance_mm.toFixed(1)} mm</span></div>
+                      <div><span class="k">Hydration</span><span class="v">${c.telemetry.hydration_pf.toFixed(1)} pF</span></div>
+                      <div><span class="k">LED / sensor</span><span class="v">${c.telemetry.temp_led_c.toFixed(1)}°C / ${c.telemetry.temp_sensor_c.toFixed(1)}°C</span></div>
+                      <div><span class="k">Battery</span><span class="v">${c.telemetry.battery_mv} mV</span></div>
+                    </div>
+                  `
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
       }
     </section>
+  `;
+}
 
+function renderCapturesAnalysisSubView(): string {
+  return `
     <section class="card">
-      <h3>Local Archive Ledger</h3>
-      <div class="ledger">
-        ${state.captures
-          .map((c) => {
-            const isRawBurst = c.filename.toLowerCase().endsWith(".bin");
-            const isSelected = state.selectedCapturePath === c.path;
-            const status = isRawBurst
-              ? `<span class="tag">Raw LPB1 Burst</span>`
-              : c.verified
-                ? `<span class="status-inline ok"><span class="status-dot"></span><span>Verified</span></span>`
-                : `<span class="status-inline err"><span class="status-dot"></span><span>Failed</span></span>`;
-            const isUploading = state.uploadingPath === c.path;
-            return `
-              <div class="ledger-row selectable ${isSelected ? "selected" : ""}" data-preview-capture="${escapeHtml(c.path)}">
-                <div class="item-header">
-                  <div>
-                    <strong class="mono">${escapeHtml(c.filename)}</strong>
-                    <div class="muted">${escapeHtml(c.captured_at_utc ?? "Unknown timestamp")} · ${formatBytes(c.size_bytes)} · ${c.frame_count ?? 12}f</div>
-                  </div>
-                  <div class="row">
-                    ${status}
-                    ${
-                      isTauriRuntime()
-                        ? `<button class="btn secondary compact" type="button" data-preview-capture-btn="${escapeHtml(c.path)}" ${state.frameGalleryBusy ? "disabled" : ""}>Preview Frames</button>`
-                        : ""
-                    }
-                    ${
-                      isTauriRuntime() && isRawBurst
-                        ? `<button class="btn secondary compact" type="button" data-package-burst="${escapeHtml(c.path)}">Package .loupe</button>`
-                        : ""
-                    }
-                    ${
-                      isTauriRuntime()
-                        ? `<button class="btn secondary compact" type="button" data-analyze-local="${escapeHtml(c.path)}" ${state.localAnalysisBusy ? "disabled" : ""}>Analyze Locally</button>`
-                        : ""
-                    }
-                    ${
-                      canCloud && c.verified
-                        ? `<button class="btn compact" type="button" data-upload-capture="${escapeHtml(c.path)}" ${isUploading ? "disabled" : ""}>
-                            ${isUploading ? "Uploading..." : "Upload to Server"}
-                          </button>`
-                        : ""
-                    }
-                  </div>
-                </div>
-
-                <div class="verify-chain">
-                  <span class="verify-step ${c.verified ? "ok" : ""}">01 Ed25519 CA (${escapeHtml(c.ca_key_id ?? "loupe-factory-ca-v1")})</span>
-                  <span>·</span>
-                  <span class="verify-step ${c.verified ? "ok" : ""}">02 ECDSA P-256</span>
-                  <span>·</span>
-                  <span class="verify-step ${c.verified ? "ok" : "err"}">03 ${c.frame_count ?? 0}f SHA-256 + LCAL</span>
-                </div>
-
-                ${
-                  c.verification_error
-                    ? `<div class="alert err">${escapeHtml(c.verification_error)}</div>`
-                    : ""
-                }
-
-                ${
-                  c.telemetry
-                    ? `
-                  <div class="kv-grid">
-                    <div><span class="k">Serial</span><span class="v">${escapeHtml(c.device_serial ?? "—")}</span></div>
-                    <div><span class="k">Counter</span><span class="v">#${c.capture_counter ?? "—"}</span></div>
-                    <div><span class="k">ToF Distance</span><span class="v">${c.telemetry.tof_distance_mm.toFixed(1)} mm</span></div>
-                    <div><span class="k">Hydration</span><span class="v">${c.telemetry.hydration_pf.toFixed(1)} pF</span></div>
-                    <div><span class="k">LED / Sensor</span><span class="v">${c.telemetry.temp_led_c.toFixed(1)}°C / ${c.telemetry.temp_sensor_c.toFixed(1)}°C</span></div>
-                    <div><span class="k">Battery</span><span class="v">${c.telemetry.battery_mv} mV</span></div>
-                  </div>
-                `
-                    : ""
-                }
-              </div>
-            `;
-          })
-          .join("")}
-      </div>
-    </section>
-
-    <section class="card burst-preview-card">
-      <div class="item-header" style="margin-bottom: 10px;">
+      <div class="item-header mb-md">
         <div>
-          <h3>Offline Cosmetic Skin Analysis</h3>
-          <div class="muted">12-frame radiometric engine (Mexameter 850/660, 525/590/660 unmixing, 405 nm fluorescence, near-field PS &amp; relief) running locally in Rust.</div>
+          <h2>Offline skin analysis</h2>
+          <div class="muted-sm">12-frame radiometric reconstruction running locally in Rust</div>
         </div>
         ${
           state.localAnalysis
             ? `<span class="tag ok">${state.localAnalysis.frame_count}f · ${state.localAnalysis.elapsed_ms.toFixed(0)} ms</span>`
-            : `<span class="tag">Zero Cloud</span>`
+            : `<span class="tag">Local engine</span>`
         }
       </div>
 
-      ${state.localAnalysisError ? `<div class="alert err">${escapeHtml(state.localAnalysisError)}</div>` : ""}
+      ${state.localAnalysisError ? `<div class="alert err mb-md">${escapeHtml(state.localAnalysisError)}</div>` : ""}
       ${
         state.localAnalysisBusy
-          ? `<p class="muted">Running 12-frame reconstruction &amp; FFT Poisson height map…</p>`
+          ? `<p class="muted">Running 12-frame reconstruction &amp; Poisson relief map…</p>`
           : !state.localAnalysis
-            ? `<p class="muted">Click <strong>Analyze Locally</strong> on any saved <code>.loupe</code> or <code>LPB1</code> burst file.</p>`
+            ? `<p class="empty-state">Select <strong>Analyze</strong> on any capture in Archive &amp; Verify to inspect spectral maps and biomarker indices</p>`
             : (() => {
                 const a = state.localAnalysis;
                 const activeUrl = state.localAnalysisMaps[state.localAnalysisActiveMap];
-                const scoreRows: Array<[string, number | null]> = [
-                  ["Pigmentation", a.scores.pigmentation],
-                  ["Redness", a.scores.redness],
-                  ["Texture & Pores", a.scores.texture_pores],
-                  ["Fluorescence", a.scores.fluorescence],
-                  ["Shine Control", a.scores.shine],
-                  ["Hydration", a.scores.hydration],
+                const scoreRows: Array<[string, number | null, string]> = [
+                  ["Pigmentation", a.scores.pigmentation, "var(--spec-melanin)"],
+                  ["Redness", a.scores.redness, "var(--spec-erythema)"],
+                  ["Texture & pores", a.scores.texture_pores, "var(--spec-topography)"],
+                  ["405 nm fluorescence", a.scores.fluorescence, "var(--spec-uv)"],
+                  ["Surface shine", a.scores.shine, "var(--spec-hydration)"],
+                  ["Hydration", a.scores.hydration, "var(--spec-hydration)"],
                 ];
                 return `
                   <div class="analysis-layout">
                     <div>
-                      <div class="row" style="margin-bottom: 8px;">
+                      <div class="row mb-sm">
                         ${a.map_names
                           .map(
                             (mn) =>
@@ -2989,22 +3121,23 @@ function renderCapturesView(): string {
                         ${
                           activeUrl
                             ? `<img src="${escapeHtml(activeUrl)}" alt="${escapeHtml(localMapLabel(state.localAnalysisActiveMap))}" />`
-                            : `<div class="muted">Select a map…</div>`
+                            : `<div class="muted">Select a map</div>`
                         }
                       </div>
                     </div>
-                    <div class="stack-sm">
+                    <div class="stack-md">
                       <div class="score-list">
                         ${scoreRows
                           .filter(([, v]) => v !== null)
-                          .map(
-                            ([lbl, val]) => `
-                          <div class="score-row">
+                          .map(([lbl, val, color]) => {
+                            const frac = Math.max(0, Math.min(100, val ?? 0)) / 100;
+                            return `
+                          <div class="score-row" style="--score-color: ${color};">
                             <div class="score-head"><span>${escapeHtml(lbl)}</span><span class="mono">${(val ?? 0).toFixed(0)} / 100</span></div>
-                            <div class="score-bar"><div class="score-fill" style="width:${Math.max(0, Math.min(100, val ?? 0)).toFixed(1)}%"></div></div>
+                            <div class="score-bar"><div class="score-fill" style="transform: scaleX(${frac.toFixed(3)});"></div></div>
                           </div>
-                        `
-                          )
+                        `;
+                          })
                           .join("")}
                       </div>
                       <div class="row">
@@ -3013,7 +3146,7 @@ function renderCapturesView(): string {
                             ([k, v]) =>
                               `<span class="tag ${
                                 k === "dark_seal_ok" ? (v ? "ok" : "err") : v ? "warn" : "ok"
-                              }">${escapeHtml(k.replaceAll("_", " "))}: ${v ? "YES" : "NO"}</span>`
+                              }">${escapeHtml(k.replaceAll("_", " "))}: ${v ? "Yes" : "No"}</span>`
                           )
                           .join("")}
                       </div>
@@ -3033,14 +3166,14 @@ function renderCapturesView(): string {
     </section>
 
     <section class="card">
-      <h3>Longitudinal Compare (Swipe Curtain)</h3>
-      <p class="subtitle">Aligns a follow-up scan onto a baseline scan with SE(2) registration and reports cosmetic appearance deltas.</p>
+      <h2>Longitudinal compare</h2>
+      <p class="subtitle">SE(2) registration aligning a follow-up capture onto a baseline scan</p>
       ${
         state.scan.guidanceCandidates.length < 2
-          ? `<p class="muted">${isTauriRuntime() ? "Save at least 2 local .loupe or burst_*.bin scans to compare side-by-side." : "Available in the Tauri desktop/mobile runtime."}</p>`
+          ? `<p class="muted">${isTauriRuntime() ? "Save at least two local captures to compare side by side" : "Available in Tauri desktop and mobile"}</p>`
           : `
-        <div class="row" style="margin-bottom: 10px;">
-          <select id="cmp-baseline-select" style="flex:1;min-width:180px;">
+        <div class="row-stretch mb-md">
+          <select id="cmp-baseline-select" class="flex-1">
             ${state.scan.guidanceCandidates
               .map(
                 (c) =>
@@ -3048,37 +3181,37 @@ function renderCapturesView(): string {
               )
               .join("")}
           </select>
-          <select id="cmp-followup-select" style="flex:1;min-width:180px;">
+          <select id="cmp-followup-select" class="flex-1">
             ${state.scan.guidanceCandidates
               .map(
                 (c) =>
-                  `<option value="${escapeHtml(c.path)}" ${c.path === state.compareFollowupPath ? "selected" : ""}>Follow-Up: ${escapeHtml(c.filename)}</option>`
+                  `<option value="${escapeHtml(c.path)}" ${c.path === state.compareFollowupPath ? "selected" : ""}>Follow-up: ${escapeHtml(c.filename)}</option>`
               )
               .join("")}
           </select>
           <button id="btn-compare-local" class="btn compact" type="button" ${state.compareBusy ? "disabled" : ""}>
-            ${state.compareBusy ? "Aligning…" : "Compare Aligned"}
+            ${icon("compare", 14)}<span>${state.compareBusy ? "Aligning…" : "Compare"}</span>
           </button>
         </div>
       `
       }
-      ${state.compareError ? `<div class="alert err">${escapeHtml(state.compareError)}</div>` : ""}
+      ${state.compareError ? `<div class="alert err mb-md">${escapeHtml(state.compareError)}</div>` : ""}
       ${
         state.compareResult && state.compareBaselineUrl && state.compareFollowupUrl
           ? `
-        <div class="row" style="margin-bottom: 10px;">
-          <span class="tag ${state.compareResult.alignment.state === "locked" ? "ok" : "warn"}">${escapeHtml(state.compareResult.alignment.state.toUpperCase())}</span>
-          <span class="mono muted">Δx ${state.compareResult.alignment.dx_mm.toFixed(2)} mm · Δy ${state.compareResult.alignment.dy_mm.toFixed(2)} mm · Δθ ${state.compareResult.alignment.dtheta_deg.toFixed(1)}° · NCC ${state.compareResult.alignment.ncc.toFixed(2)} · Overlap ${state.compareResult.alignment.overlap_pct.toFixed(0)}%</span>
+        <div class="row mb-md">
+          <span class="tag ${state.compareResult.alignment.state === "locked" ? "ok" : "warn"}">${escapeHtml(state.compareResult.alignment.state)}</span>
+          <span class="mono muted-sm">Δx ${state.compareResult.alignment.dx_mm.toFixed(2)} mm · Δy ${state.compareResult.alignment.dy_mm.toFixed(2)} mm · Δθ ${state.compareResult.alignment.dtheta_deg.toFixed(1)}° · NCC ${state.compareResult.alignment.ncc.toFixed(2)} · Overlap ${state.compareResult.alignment.overlap_pct.toFixed(0)}%</span>
         </div>
         <div class="swipe-stage">
           <img class="swipe-img" src="${escapeHtml(state.compareBaselineUrl)}" alt="Baseline aligned" />
           <img id="swipe-followup-img" class="swipe-img swipe-top" src="${escapeHtml(state.compareFollowupUrl)}" alt="Follow-up aligned" style="clip-path: inset(0 ${100 - state.compareSwipePct}% 0 0);" />
           <div id="swipe-divider" class="swipe-divider" style="left:${state.compareSwipePct}%"></div>
-          <span class="swipe-label left">Follow-Up</span>
+          <span class="swipe-label left">Follow-up</span>
           <span class="swipe-label right">Baseline</span>
         </div>
-        <input id="swipe-slider" type="range" min="0" max="100" value="${state.compareSwipePct}" style="width:100%;margin-top:8px;" />
-        <div class="kv-grid" style="margin-top: 12px;">
+        <input id="swipe-slider" type="range" min="0" max="100" value="${state.compareSwipePct}" class="mt-sm" />
+        <div class="kv-grid mt-md">
           ${state.compareResult.deltas
             .map(
               (d) =>
@@ -3092,7 +3225,11 @@ function renderCapturesView(): string {
           : ""
       }
     </section>
+  `;
+}
 
+function renderCapturesTrendsSubView(canCloud: boolean): string {
+  return `
     ${renderTrendAndExportsCard()}
     ${renderUploadQueueCard()}
     ${canCloud ? renderAiInsightsCard() : ""}
@@ -3100,9 +3237,9 @@ function renderCapturesView(): string {
       canCloud
         ? `
       <section class="card">
-        <div class="item-header" style="margin-bottom: 10px;">
-          <h3>Cloud Captures</h3>
-          <div class="row" style="max-width: 240px; width: 100%;">
+        <div class="item-header mb-md">
+          <h3>Cloud captures</h3>
+          <div class="w-filter">
             <select id="cloud-site-filter" aria-label="Filter cloud captures by body site">
               <option value="">All body sites</option>
               ${state.bodySites
@@ -3116,7 +3253,7 @@ function renderCapturesView(): string {
         </div>
         ${
           state.cloudCaptures.length === 0
-            ? `<p class="muted">${state.cloudCapturesLoading ? "Loading cloud captures..." : "No captures uploaded to this server yet."}</p>`
+            ? `<p class="muted">${state.cloudCapturesLoading ? "Loading cloud captures…" : "No captures uploaded yet"}</p>`
             : `
           <div class="ledger">
             ${state.cloudCaptures
@@ -3126,11 +3263,11 @@ function renderCapturesView(): string {
                 <div class="item-header">
                   <div>
                     <strong class="mono">Counter #${cc.capture_counter}</strong>
-                    <div class="muted">${escapeHtml(cc.captured_at_utc)} · ${formatBytes(cc.archive_size_bytes)}</div>
+                    <div class="muted-sm">${escapeHtml(cc.captured_at_utc)} · ${formatBytes(cc.archive_size_bytes)}</div>
                   </div>
                   <div class="row">
                     <span class="tag ${cc.signature_verified ? "ok" : "err"}">${cc.signature_verified ? "Verified" : "Unverified"}</span>
-                    <button class="btn secondary compact" type="button" data-view-results="${escapeHtml(cc.id)}">View Results</button>
+                    <button class="btn secondary compact" type="button" data-view-results="${escapeHtml(cc.id)}">${icon("preview", 14)}<span>Results</span></button>
                   </div>
                 </div>
               </div>
@@ -3142,22 +3279,22 @@ function renderCapturesView(): string {
         }
         ${
           state.resultsLoading
-            ? `<p class="muted" style="margin-top: 10px;">Loading analysis results...</p>`
+            ? `<p class="muted mt-md">Loading analysis results…</p>`
             : state.selectedResults
               ? `
-            <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
-              <h4>Analysis Results · Capture #${state.selectedResults.capture.capture_counter}</h4>
+            <div class="results-panel">
+              <h4>Analysis results · Capture #${state.selectedResults.capture.capture_counter}</h4>
               ${
                 state.selectedResults.results.length === 0
-                  ? `<p class="muted">No analysis results recorded yet.</p>`
+                  ? `<p class="muted">No analysis results recorded yet</p>`
                   : state.selectedResults.results
                       .map((r) => {
                         const metricEntries = Object.entries(r.metrics_json ?? {});
                         return `
-                          <div style="margin-top: 10px;">
-                            <div class="row" style="margin-bottom: 6px;">
+                          <div class="mt-md">
+                            <div class="row mb-sm">
                               <span class="tag ${r.status === "succeeded" || r.status === "completed" ? "ok" : r.status === "failed" ? "err" : "warn"}">${escapeHtml(r.status)}</span>
-                              <span class="mono muted">${escapeHtml(r.pipeline_kind)} v${escapeHtml(r.pipeline_version)}</span>
+                              <span class="mono muted-sm">${escapeHtml(r.pipeline_kind)} v${escapeHtml(r.pipeline_version)}</span>
                             </div>
                             ${r.error_message ? `<div class="alert err">${escapeHtml(r.error_message)}</div>` : ""}
                             ${(() => {
@@ -3193,11 +3330,11 @@ function renderCapturesView(): string {
                                         )}</span></div>`
                                     )
                                     .join("")}</div>`
-                                : `<p class="muted">Metrics pending worker completion.</p>`
+                                : `<p class="muted">Metrics pending worker completion</p>`
                             }
                             ${
                               r.ai_feedback_md
-                                ? `<div class="alert ok" style="margin-top: 8px;">${escapeHtml(r.ai_feedback_md)}</div>`
+                                ? `<div class="alert ok mt-sm">${escapeHtml(r.ai_feedback_md)}</div>`
                                 : ""
                             }
                           </div>
@@ -3216,52 +3353,107 @@ function renderCapturesView(): string {
   `;
 }
 
-function renderSettingsView(): string {
+function renderCapturesView(): string {
+  const canCloud = state.profile.authenticated && !state.profile.localOnlyMode;
+  const pendingQueue = state.uploadQueue.filter((i) => i.status !== "completed").length;
+  const subTabs: Array<{ id: CapturesSubTab; label: string; iconHtml: string; count?: number }> = [
+    { id: "archive", label: "Archive & verify", iconHtml: icon("archive", 16), count: state.captures.length },
+    { id: "analysis", label: "Analysis & compare", iconHtml: icon("layers", 16) },
+    { id: "trends", label: "Trends & sync", iconHtml: icon("trends", 16), count: pendingQueue > 0 ? pendingQueue : undefined },
+  ];
+
+  const subContent =
+    state.capturesSubTab === "archive"
+      ? renderCapturesArchiveSubView(canCloud)
+      : state.capturesSubTab === "analysis"
+        ? renderCapturesAnalysisSubView()
+        : renderCapturesTrendsSubView(canCloud);
+
   return `
     <div class="section-head">
       <div>
-        <span class="eyebrow">Client Configuration · Warm Precision</span>
+        <span class="eyebrow">Cryptographic provenance &amp; biomarkers</span>
+        <h1>Captures</h1>
+      </div>
+      <div class="row">
+        <button id="refresh-captures-btn" class="btn secondary compact" type="button">${icon("refresh", 14)}<span>Rescan local</span></button>
+        ${
+          canCloud
+            ? `<button id="refresh-cloud-captures-btn" class="btn secondary compact" type="button" ${state.cloudCapturesLoading ? "disabled" : ""}>${icon("refresh", 14)}<span>Refresh cloud</span></button>`
+            : ""
+        }
+      </div>
+    </div>
+
+    <div class="subnav" role="tablist" aria-label="Captures sections">
+      ${subTabs
+        .map(
+          (st) => `
+        <button type="button" role="tab" aria-selected="${state.capturesSubTab === st.id ? "true" : "false"}" data-captures-subtab="${st.id}" class="${state.capturesSubTab === st.id ? "active" : ""}">
+          ${st.iconHtml}
+          <span>${st.label}</span>
+          ${st.count !== undefined ? `<span class="nav-count">${st.count}</span>` : ""}
+        </button>
+      `
+        )
+        .join("")}
+    </div>
+
+    ${subContent}
+  `;
+}
+
+function renderSettingsView(): string {
+  const telemetry = getTelemetryPrefs();
+  return `
+    <div class="section-head">
+      <div>
+        <span class="eyebrow">Client configuration</span>
         <h1>Settings</h1>
       </div>
-      <span class="tag">${isTauriRuntime() ? "Tauri Native" : "Web Preview"}</span>
+      <span class="tag">${isTauriRuntime() ? "Tauri native" : "Web preview"}</span>
     </div>
 
     <div class="grid-2">
-      <section class="card stack-sm">
-        <h3>Appearance</h3>
-        <p class="subtitle" style="margin-bottom:4px;">
-          Auto follows Loupe Brand Guidelines: Optical Obsidian during Live Scan, Ceramic Porcelain in workspace views.
-        </p>
-        <div class="segmented">
-          <button data-theme-mode="auto" class="${state.themeMode === "auto" ? "active" : ""}" type="button">Auto</button>
-          <button data-theme-mode="light" class="${state.themeMode === "light" ? "active" : ""}" type="button">Porcelain</button>
-          <button data-theme-mode="dark" class="${state.themeMode === "dark" ? "active" : ""}" type="button">Obsidian</button>
+      <section class="panel-stack">
+        <div class="panel-section">
+          <h3>Appearance</h3>
+          <p class="subtitle">
+            Auto uses Optical Obsidian during Live Scan and Ceramic Porcelain in workspace views
+          </p>
+          <div class="segmented">
+            <button data-theme-mode="auto" class="${state.themeMode === "auto" ? "active" : ""}" type="button">Auto</button>
+            <button data-theme-mode="light" class="${state.themeMode === "light" ? "active" : ""}" type="button">Porcelain</button>
+            <button data-theme-mode="dark" class="${state.themeMode === "dark" ? "active" : ""}" type="button">Obsidian</button>
+          </div>
         </div>
 
-        <h3 style="margin-top:10px;">Server Endpoint</h3>
-        <div class="field" style="margin-bottom:4px;">
-          <label for="settings-server-url">Active Server URL</label>
-          <input
-            id="settings-server-url"
-            type="url"
-            value="${escapeHtml(state.profile.serverUrl)}"
-          />
-        </div>
+        <div class="panel-section">
+          <h3>Server endpoint</h3>
+          <div class="field compact-field">
+            <label for="settings-server-url">Active server URL</label>
+            <input
+              id="settings-server-url"
+              type="url"
+              value="${escapeHtml(state.profile.serverUrl)}"
+            />
+          </div>
 
-        <div class="row">
-          <button id="settings-save-url" class="btn" type="button">Save &amp; Discover</button>
-          <button id="settings-reset-cloud" class="btn secondary" type="button">Loupe Cloud</button>
+          <div class="row">
+            <button id="settings-save-url" class="btn" type="button">${icon("check", 16)}<span>Save &amp; discover</span></button>
+            <button id="settings-reset-cloud" class="btn secondary" type="button">Loupe Cloud</button>
+          </div>
         </div>
       </section>
 
       <section class="card">
-        <h3>Local Archive &amp; Trust Anchor</h3>
+        <h3>Local archive &amp; trust anchor</h3>
         <p class="subtitle">
-          Configure local <code>.loupe</code> archive folder and review embedded Factory CA trust settings.
+          Local <code>.loupe</code> storage directory and embedded Factory CA
         </p>
 
         <div class="field">
-          <label for="settings-captures-dir">Local Captures Directory</label>
+          <label for="settings-captures-dir">Captures directory</label>
           <input
             id="settings-captures-dir"
             type="text"
@@ -3270,13 +3462,48 @@ function renderSettingsView(): string {
         </div>
 
         <div class="kv-grid">
-          <div><span class="k">Factory Root CA</span><span class="v">loupe-factory-ca-v1</span></div>
+          <div><span class="k">Factory root CA</span><span class="v">loupe-factory-ca-v1</span></div>
           <div><span class="k">Verifier</span><span class="v">loupe-client-core</span></div>
           <div><span class="k">Hardware</span><span class="v">STM32N6570-DK / Rev E</span></div>
           <div><span class="k">Server</span><span class="v">${escapeHtml(state.profile.serverUrl.replace(/^https?:\/\//, ""))}</span></div>
         </div>
       </section>
     </div>
+
+    <section class="card mt-lg">
+      <h3>Privacy &amp; diagnostics (opt-in)</h3>
+      <p class="subtitle">
+        Disabled by default. Hosted by Loupe in the EU (OVHcloud) — no third-party trackers, no user IDs, no device serials, and never any skin or capture data.
+      </p>
+
+      <div class="row mt-md" style="justify-content:space-between;align-items:flex-start;gap:16px;">
+        <div>
+          <label for="settings-optin-analytics" style="font-weight:500;display:block;">Anonymous usage analytics (Umami)</label>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">
+            Shares screen navigation and high-level feature usage (platform &amp; app version only) to help us improve Loupe.
+          </p>
+        </div>
+        <input
+          id="settings-optin-analytics"
+          type="checkbox"
+          ${telemetry.analyticsOptIn ? "checked" : ""}
+        />
+      </div>
+
+      <div class="row mt-md" style="justify-content:space-between;align-items:flex-start;gap:16px;">
+        <div>
+          <label for="settings-optin-crashes" style="font-weight:500;display:block;">Crash &amp; error reporting (GlitchTip)</label>
+          <p class="muted" style="margin:2px 0 0;font-size:12px;">
+            Sends scrubbed exception stack traces when something breaks (30-day automatic retention; emails, tokens, and local paths are redacted).
+          </p>
+        </div>
+        <input
+          id="settings-optin-crashes"
+          type="checkbox"
+          ${telemetry.crashesOptIn ? "checked" : ""}
+        />
+      </div>
+    </section>
   `;
 }
 
@@ -3366,12 +3593,22 @@ function bindEvents(): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-captures-subtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.capturesSubtab as CapturesSubTab;
+      if (next === state.capturesSubTab) return;
+      state.capturesSubTab = next;
+      render();
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.tab as AppTab;
       if (next === state.tab) return;
       state.tab = next;
       state.statusBanner = null;
+      trackScreen(`/${next}`, next);
       render();
       if (next === "captures" && isTauriRuntime()) {
         void handleRefreshCaptures();
@@ -3417,7 +3654,7 @@ function bindEvents(): void {
         .querySelector("#viewport-reticle")
         ?.classList.toggle("hidden", !state.scan.hasFrame || !state.scan.showReticle);
       const btn = document.querySelector<HTMLButtonElement>("#btn-toggle-reticle");
-      if (btn) btn.textContent = `Reticle: ${state.scan.showReticle ? "ON" : "OFF"}`;
+      if (btn) btn.innerHTML = `${icon("reticle", 14)}<span>Reticle: ${state.scan.showReticle ? "On" : "Off"}</span>`;
     });
 
     const skinSealChk = document.querySelector<HTMLInputElement>("#chk-skin-seal");
@@ -3431,12 +3668,11 @@ function bindEvents(): void {
       void handleSetGuidanceEnabled(guideChk.checked);
     });
 
-    document.querySelectorAll<HTMLInputElement>("[data-guide-ref]").forEach((chk) => {
-      chk.addEventListener("change", () => {
-        const selected = Array.from(
-          document.querySelectorAll<HTMLInputElement>("[data-guide-ref]:checked")
-        ).map((el) => el.dataset.guideRef || "");
-        state.scan.guidanceSelectedPaths = selected.filter(Boolean);
+    document.querySelectorAll<HTMLInputElement>("[data-guide-ref]").forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        const path = radio.dataset.guideRef || "";
+        state.scan.guidanceSelectedPaths = path ? [path] : [];
         void handleSetGuidanceEnabled(state.scan.guidanceSelectedPaths.length > 0);
       });
     });
@@ -3484,9 +3720,7 @@ function bindEvents(): void {
       btn.addEventListener("click", () => {
         const mode = Number(btn.dataset.light);
         state.scan.lightMode = mode;
-        document
-          .querySelectorAll("[data-light]")
-          .forEach((b) => b.classList.toggle("active", b === btn));
+        syncOpticsControlsDom();
         void pushDeviceConfig(CFG_MASK_LIGHT_MODE, { light_mode: mode });
       });
     });
@@ -3511,6 +3745,8 @@ function bindEvents(): void {
         document
           .querySelectorAll("[data-engine]")
           .forEach((b) => b.classList.toggle("active", b === btn));
+        void setDemosaicOptions({ demosaicInRust: state.scan.demosaicInRust });
+        updateScanHud();
       });
     });
 
@@ -3519,11 +3755,15 @@ function bindEvents(): void {
         const gamma = btn.dataset.gamma as DemosaicGammaMode;
         state.scan.gammaMode = gamma;
         renderer?.setOptions({ gammaMode: gamma });
+        void setDemosaicOptions({ gammaMode: gamma });
         document
           .querySelectorAll("[data-gamma]")
           .forEach((b) => b.classList.toggle("active", b === btn));
+        updateScanHud();
         if (state.scan.syntheticActive) {
           void loadSyntheticStrategyBPattern();
+        } else if (!state.scan.demosaicInRust && lastRawCfaFrame && renderer) {
+          void renderer.renderFrame(lastRawCfaFrame);
         }
       });
     });
@@ -3533,10 +3773,14 @@ function bindEvents(): void {
       const w = Number(irSlider.value);
       state.scan.irSubtractWeight = w;
       renderer?.setOptions({ irSubtractWeight: w });
+      void setDemosaicOptions({ irSubtractWeight: w });
       const lbl = document.querySelector<HTMLSpanElement>("#val-ir");
       if (lbl) lbl.textContent = w.toFixed(3);
+      updateScanHud();
       if (state.scan.syntheticActive) {
         void loadSyntheticStrategyBPattern();
+      } else if (!state.scan.demosaicInRust && lastRawCfaFrame && renderer) {
+        void renderer.renderFrame(lastRawCfaFrame);
       }
     });
   }
@@ -3729,10 +3973,10 @@ function bindEvents(): void {
       void (async () => {
         try {
           const pkg = await packageBurstToLoupe(path, state.capturesDir);
-          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}) — verified offline!`;
+          state.statusBanner = `Packaged ${pkg.filename} (${pkg.frame_count}f, counter #${pkg.capture_counter}) — verified offline`;
           await handleRefreshCaptures();
         } catch (err) {
-          state.frameGalleryError = err instanceof Error ? err.message : "Packaging failed.";
+          state.frameGalleryError = errorMessage(err, "Packaging failed.");
           render();
         }
       })();
@@ -3759,7 +4003,10 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLButtonElement>("[data-analyze-local]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const path = btn.dataset.analyzeLocal;
-      if (path) void handleAnalyzeLocalPath(path);
+      if (path) {
+        state.capturesSubTab = "analysis";
+        void handleAnalyzeLocalPath(path);
+      }
     });
   });
 
@@ -3824,6 +4071,19 @@ function bindEvents(): void {
   dirInput?.addEventListener("change", () => {
     state.capturesDir = dirInput.value.trim();
   });
+
+  const optInAnalytics = document.querySelector<HTMLInputElement>("#settings-optin-analytics");
+  optInAnalytics?.addEventListener("change", () => {
+    setAnalyticsOptIn(optInAnalytics.checked);
+    if (optInAnalytics.checked) {
+      trackEvent("analytics_opt_in_enabled", {}, "/settings");
+    }
+  });
+
+  const optInCrashes = document.querySelector<HTMLInputElement>("#settings-optin-crashes");
+  optInCrashes?.addEventListener("change", () => {
+    setCrashReportingOptIn(optInCrashes.checked);
+  });
 }
 
 function dismissLaunchSplash(): void {
@@ -3843,6 +4103,15 @@ window.addEventListener("beforeunload", () => {
   }
 });
 
+window.addEventListener("error", (ev) => {
+  captureAppError(ev.error ?? new Error(ev.message), "window.error");
+});
+
+window.addEventListener("unhandledrejection", (ev) => {
+  captureAppError(ev.reason ?? new Error("Unhandled promise rejection"), "window.unhandledrejection");
+});
+
+initTelemetry();
 render();
 dismissLaunchSplash();
 void hydrateCloudSession();
