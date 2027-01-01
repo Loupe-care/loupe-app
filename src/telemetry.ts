@@ -19,7 +19,7 @@ export const UMAMI_ENDPOINT = "https://cloud.loupe.care/_u/api/send";
 export const UMAMI_BATCH_ENDPOINT = "https://cloud.loupe.care/_u/api/batch";
 export const UMAMI_APP_WEBSITE_ID = "def4e92c-3536-46e8-8063-d856ac962444";
 export const GLITCHTIP_APP_DSN =
-  "https://8b361eede016469390a716a336cbef66@errors.loupe.care/1";
+  "https://8b361eede016469390a716a336cbef66@bug-report.loupe.care/1";
 
 const APP_VERSION = "0.1.0";
 const MAX_QUEUE_LEN = 100;
