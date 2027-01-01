@@ -132,6 +132,8 @@ export async function verifyLoupeArchive(
 export interface ConnectDeviceOptions {
   wifiAddr?: string;
   demosaicInRust?: boolean;
+  gammaMode?: string;
+  irSubtractWeight?: number;
 }
 
 export async function connectDevice(
@@ -156,7 +158,24 @@ export async function connectDevice(
     mode,
     wifiAddr: options?.wifiAddr?.trim() || null,
     demosaicInRust: options?.demosaicInRust ?? false,
+    gammaMode: options?.gammaMode ?? null,
+    irSubtractWeight: options?.irSubtractWeight ?? null,
     previewChannel,
+  });
+}
+
+export async function setDemosaicOptions(options: {
+  demosaicInRust?: boolean;
+  gammaMode?: string;
+  irSubtractWeight?: number;
+}): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("set_demosaic_options", {
+    demosaicInRust: options.demosaicInRust ?? null,
+    gammaMode: options.gammaMode ?? null,
+    irSubtractWeight: options.irSubtractWeight ?? null,
   });
 }
 

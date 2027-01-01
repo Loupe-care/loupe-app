@@ -16,8 +16,8 @@ use loupe_client_core::{
     current_utc_rfc3339, now_unix_secs, AiFeedbackRequest, AiFeedbackResponse, BodySiteSummary,
     CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig, DemosaicContext,
     DevSigningBundle, DeviceCert, DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession,
-    DeviceSummary, LoupeArchive, LoupeServerClient, PixelLayout, PreviewFrame, QueuedUpload,
-    RspHelloAck, ServerCapabilities, UploadQueue, UserSummary, VerificationReport,
+    DeviceSummary, GammaMode, LoupeArchive, LoupeServerClient, PixelLayout, PreviewFrame,
+    QueuedUpload, RspHelloAck, ServerCapabilities, UploadQueue, UserSummary, VerificationReport,
     DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
 };
 use serde::{Deserialize, Serialize};
@@ -51,20 +51,89 @@ fn encode_lpfr_packet(
     out
 }
 
+fn parse_gamma_mode(mode: &str) -> Result<GammaMode, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "sqrt" => Ok(GammaMode::Sqrt),
+        "srgb" => Ok(GammaMode::Srgb),
+        "linear" => Ok(GammaMode::Linear),
+        other => Err(format!("unsupported gamma mode: {other}")),
+    }
+}
+
+fn default_live_demosaic_config() -> DemosaicConfig {
+    DemosaicConfig {
+        output_layout: PixelLayout::Rgba8,
+        ..DemosaicConfig::strategy_b_preview()
+    }
+}
+
 /// Managed handle to the active USB-C or Wi-Fi SoftAP `DeviceSession`.
 pub struct DeviceManager {
     session: Arc<Mutex<Option<DeviceSession>>>,
     preview_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     event_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    demosaic_in_rust: Arc<AtomicBool>,
+    demosaic_config: Arc<std::sync::RwLock<DemosaicConfig>>,
+    demosaic_ctx: Arc<std::sync::RwLock<Arc<DemosaicContext>>>,
 }
 
 impl Default for DeviceManager {
     fn default() -> Self {
+        let cfg = default_live_demosaic_config();
+        let ctx = Arc::new(DemosaicContext::new(cfg));
         Self {
             session: Arc::new(Mutex::new(None)),
             preview_task: Arc::new(Mutex::new(None)),
             event_task: Arc::new(Mutex::new(None)),
+            demosaic_in_rust: Arc::new(AtomicBool::new(false)),
+            demosaic_config: Arc::new(std::sync::RwLock::new(cfg)),
+            demosaic_ctx: Arc::new(std::sync::RwLock::new(ctx)),
         }
+    }
+}
+
+impl DeviceManager {
+    fn apply_demosaic_options(
+        &self,
+        demosaic_in_rust: Option<bool>,
+        gamma_mode: Option<&str>,
+        ir_subtract_weight: Option<f32>,
+    ) -> Result<(), String> {
+        if let Some(in_rust) = demosaic_in_rust {
+            self.demosaic_in_rust.store(in_rust, Ordering::Relaxed);
+        }
+
+        let parsed_gamma = match gamma_mode {
+            Some(mode) => Some(parse_gamma_mode(mode)?),
+            None => None,
+        };
+
+        if parsed_gamma.is_some() || ir_subtract_weight.is_some() {
+            let updated_cfg = {
+                let mut cfg = self
+                    .demosaic_config
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(gamma) = parsed_gamma {
+                    cfg.gamma = gamma;
+                }
+                if let Some(weight) = ir_subtract_weight {
+                    cfg.ir_subtract_weight = if weight.is_finite() {
+                        weight.clamp(0.0, 0.75)
+                    } else {
+                        return Err("ir_subtract_weight must be finite".to_string());
+                    };
+                }
+                *cfg
+            };
+            let new_ctx = Arc::new(DemosaicContext::new(updated_cfg));
+            let mut ctx_guard = self
+                .demosaic_ctx
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *ctx_guard = new_ctx;
+        }
+        Ok(())
     }
 }
 
@@ -556,11 +625,19 @@ async fn connect_device(
     mode: String,
     wifi_addr: Option<String>,
     demosaic_in_rust: Option<bool>,
+    gamma_mode: Option<String>,
+    ir_subtract_weight: Option<f32>,
     preview_channel: Channel<Response>,
     app: AppHandle,
     state: State<'_, DeviceManager>,
     guidance: State<'_, GuidanceManager>,
 ) -> Result<RspHelloAck, String> {
+    state.apply_demosaic_options(
+        demosaic_in_rust,
+        gamma_mode.as_deref(),
+        ir_subtract_weight,
+    )?;
+
     // Close any previous session and forwarding tasks cleanly
     if let Some(h) = state.preview_task.lock().await.take() {
         h.abort();
@@ -595,11 +672,9 @@ async fn connect_device(
     let info = session.info().clone();
     *state.session.lock().await = Some(session);
 
-    let cpu_demosaic = demosaic_in_rust.unwrap_or(false);
-    let demosaic_ctx = Arc::new(DemosaicContext::new(DemosaicConfig {
-        output_layout: PixelLayout::Rgba8,
-        ..DemosaicConfig::strategy_b_preview()
-    }));
+    let demosaic_in_rust_flag = Arc::clone(&state.demosaic_in_rust);
+    let demosaic_ctx_lock = Arc::clone(&state.demosaic_ctx);
+    let guidance_demosaic_ctx = Arc::new(DemosaicContext::new(default_live_demosaic_config()));
 
     let guide_enabled = Arc::clone(&guidance.enabled);
     let guide_tracker = Arc::clone(&guidance.tracker);
@@ -618,7 +693,7 @@ async fn connect_device(
                 && !guide_busy.swap(true, Ordering::AcqRel)
             {
                 last_guide_at = Instant::now();
-                let ctx = Arc::clone(&demosaic_ctx);
+                let ctx = Arc::clone(&guidance_demosaic_ctx);
                 let trk = Arc::clone(&guide_tracker);
                 let busy = Arc::clone(&guide_busy);
                 let emit_app = guide_app.clone();
@@ -650,8 +725,14 @@ async fn connect_device(
             }
             last_ipc_sent = Instant::now();
 
+            let cpu_demosaic = demosaic_in_rust_flag.load(Ordering::Relaxed);
             let pkt = if cpu_demosaic && frame.is_raw_cfa() {
-                let ctx = Arc::clone(&demosaic_ctx);
+                let ctx = {
+                    let guard = demosaic_ctx_lock
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    Arc::clone(&*guard)
+                };
                 let seq = frame.seq;
                 let flags = frame.flags;
                 match tokio::task::spawn_blocking(move || ctx.decode_preview_frame(&frame)).await {
@@ -743,6 +824,17 @@ async fn disconnect_device(state: State<'_, DeviceManager>) -> Result<(), String
         let _ = tokio::time::timeout(Duration::from_millis(500), session.disconnect()).await;
     }
     Ok(())
+}
+
+/// Update live Strategy B RGB-IR demosaic engine, gamma curve, or IR subtraction weight.
+#[tauri::command]
+fn set_demosaic_options(
+    demosaic_in_rust: Option<bool>,
+    gamma_mode: Option<String>,
+    ir_subtract_weight: Option<f32>,
+    state: State<'_, DeviceManager>,
+) -> Result<(), String> {
+    state.apply_demosaic_options(demosaic_in_rust, gamma_mode.as_deref(), ir_subtract_weight)
 }
 
 /// Push updated preview/illumination/exposure settings to the connected Loupe.
@@ -1637,6 +1729,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connect_device,
             disconnect_device,
+            set_demosaic_options,
             set_device_config,
             trigger_burst_capture,
             package_burst_to_loupe,
@@ -1681,6 +1774,26 @@ pub fn run() {
             request_ai_feedback,
             export_analysis_report
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Loupe Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Loupe Tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<DeviceManager>();
+                tauri::async_runtime::block_on(async {
+                    if let Some(h) = state.preview_task.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(h) = state.event_task.lock().await.take() {
+                        h.abort();
+                    }
+                    if let Some(session) = state.session.lock().await.take() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            session.disconnect(),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
 }
