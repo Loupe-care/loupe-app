@@ -193,6 +193,7 @@ export interface PackagedArchiveSummary {
 }
 
 export const PKT_FLAG_RAW_CFA = 1 << 1;
+export const PKT_FLAG_RAW8_UNCOMP = 1 << 2;
 
 export const CFG_MASK_PREVIEW_ENABLED = 1 << 0;
 export const CFG_MASK_LIGHT_MODE = 1 << 1;
@@ -205,6 +206,7 @@ export const CFG_MASK_PREVIEW_RES = 1 << 6;
 export const PREVIEW_RES_AUTO = 0;
 export const PREVIEW_RES_BINNED_272 = 1;
 export const PREVIEW_RES_FULL_1120 = 2;
+export const PREVIEW_RES_RAW8_1120 = 3;
 
 export const LIGHT_MODE_OFF = 0;
 export const LIGHT_MODE_WHITE_PAR = 1;
@@ -229,12 +231,13 @@ export const WIRE_XPORT_NONE = 0;
 export const WIRE_XPORT_WIFI = 1;
 export const WIRE_XPORT_USB = 2;
 
-export type PreviewFrameEncoding = "jpeg" | "rgba8";
+export type PreviewFrameEncoding = "jpeg" | "rgba8" | "raw8";
 
 export interface PreviewFramePacket {
   seq: number;
   flags: number;
   isRawCfa: boolean;
+  isRaw8Uncompressed: boolean;
   encoding: PreviewFrameEncoding;
   width: number;
   height: number;

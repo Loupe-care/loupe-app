@@ -17,8 +17,9 @@ pub use protocol::{
     CFG_MASK_EXPOSURE_US, CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE,
     CFG_MASK_PREVIEW_ENABLED, CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES,
     EVT_REASON_BURST_ABORTED, EVT_REASON_SKIN_SEAL_FAIL, EVT_REASON_THERMAL_FAULT,
-    EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA,
-    PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
+    EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW8_UNCOMP,
+    PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
+    PREVIEW_RES_RAW8_1120,
 };
 pub use transport::{DeviceTransport, TransportKind};
 pub use usb::{LOUPE_USB_PID, LOUPE_USB_VENDOR_IF, LOUPE_USB_VID};
@@ -37,9 +38,14 @@ impl PreviewFrame {
         Self { seq, flags, jpeg }
     }
 
-    /// Returns `true` for Strategy B raw-CFA grayscale-Y JPEGs (`PKT_FLAG_RAW_CFA`).
+    /// Returns `true` for Strategy B raw-CFA frames (`PKT_FLAG_RAW_CFA`).
     pub fn is_raw_cfa(&self) -> bool {
         (self.flags & PKT_FLAG_RAW_CFA) != 0
+    }
+
+    /// Returns `true` for direct lossless uncompressed `1120x1360` RAW8 frames (`PKT_FLAG_RAW8_UNCOMP`).
+    pub fn is_raw8_uncompressed(&self) -> bool {
+        (self.flags & PKT_FLAG_RAW8_UNCOMP) != 0
     }
 }
 
@@ -137,23 +143,39 @@ impl DeviceSession {
             .await;
 
         let hello = CmdHello::current_os().encode();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            transport.send_packet(PacketType::CmdHello, 1, &hello, true),
-        )
-        .await
-        .map_err(|_| crate::error::LoupeError::Transport("CMD_HELLO write timeout".into()))??;
+        let mut ack_opt = None;
 
-        let ack = tokio::time::timeout(Duration::from_secs(2), async {
+        for attempt in 1u16..=2 {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                transport.send_packet(PacketType::CmdHello, attempt, &hello, true),
+            )
+            .await
+            .map_err(|_| crate::error::LoupeError::Transport("CMD_HELLO write timeout".into()))??;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
             loop {
-                let (hdr, payload) = transport.recv_packet().await?;
-                if hdr.pkt_type == PacketType::RspHelloAck {
-                    return RspHelloAck::decode(&payload);
+                let res = tokio::time::timeout_at(deadline, transport.recv_packet_resync()).await;
+                match res {
+                    Ok(Ok((hdr, payload))) => {
+                        if hdr.pkt_type == PacketType::RspHelloAck {
+                            ack_opt = Some(RspHelloAck::decode(&payload)?);
+                            break;
+                        }
+                        // Skip stale packets (e.g. DATA_PREVIEW_MJPEG / RSP_PONG) left over
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => break, // Attempt timed out; retry CMD_HELLO once
                 }
             }
-        })
-        .await
-        .map_err(|_| crate::error::LoupeError::Transport("CMD_HELLO timeout".into()))??;
+
+            if ack_opt.is_some() {
+                break;
+            }
+        }
+
+        let ack = ack_opt
+            .ok_or_else(|| crate::error::LoupeError::Transport("CMD_HELLO timeout".into()))?;
 
         let _ = event_tx
             .send(DeviceEvent::StateChanged(DeviceSessionState::Connected(
@@ -184,8 +206,9 @@ impl DeviceSession {
             })
             .await
             .map_err(|_| "device session closed".to_string())?;
-        reply_rx
+        tokio::time::timeout(Duration::from_secs(2), reply_rx)
             .await
+            .map_err(|_| "device config acknowledgement timed out".to_string())?
             .map_err(|_| "device session dropped reply".to_string())?
     }
 

@@ -200,3 +200,33 @@ fn rejects_invalid_inputs() {
     assert!(decode_preview_jpeg(b"not a jpeg", true, DemosaicConfig::default()).is_err());
     assert!(decode_preview_jpeg(b"not a jpeg", false, DemosaicConfig::default()).is_err());
 }
+
+#[test]
+fn decode_preview_frame_handles_uncompressed_raw8() {
+    use loupe_client_core::device::{PKT_FLAG_RAW8_UNCOMP, PKT_FLAG_RAW_CFA, PreviewFrame};
+
+    let (w, h) = (1120usize, 1360usize);
+    let mosaic = build_mosaic(w, h, CfaOrigin::VD16GZ_VENC_PREVIEW, |_x, _y, ch| match ch {
+        CfaChannel::R => 180,
+        CfaChannel::G => 120,
+        CfaChannel::B => 60,
+        CfaChannel::Ir => 0,
+    });
+    let frame = PreviewFrame::new(7, PKT_FLAG_RAW_CFA | PKT_FLAG_RAW8_UNCOMP, mosaic);
+    assert!(frame.is_raw_cfa());
+    assert!(frame.is_raw8_uncompressed());
+
+    let ctx = DemosaicContext::new(DemosaicConfig {
+        ir_subtract_weight: 0.0,
+        gamma: GammaMode::Linear,
+        output_layout: PixelLayout::Rgba8,
+        ..DemosaicConfig::strategy_b_preview()
+    });
+    let img = ctx.decode_preview_frame(&frame).unwrap();
+    assert_eq!(img.width, w);
+    assert_eq!(img.height, h);
+    assert!(img.is_raw_cfa);
+    assert_eq!(img.data.len(), w * h * 4);
+    let center = ((h / 2) * w + (w / 2)) * 4;
+    assert_eq!(&img.data[center..center + 4], &[180, 120, 60, 255]);
+}

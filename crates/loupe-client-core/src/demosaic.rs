@@ -500,8 +500,12 @@ impl DemosaicContext {
         }
     }
 
-    /// Decode a [`PreviewFrame`], automatically checking `frame.is_raw_cfa()`.
+    /// Decode a [`PreviewFrame`], automatically checking `frame.is_raw8_uncompressed()`
+    /// and `frame.is_raw_cfa()`.
     pub fn decode_preview_frame(&self, frame: &PreviewFrame) -> Result<DemosaicedImage, LoupeError> {
+        if frame.is_raw8_uncompressed() {
+            return self.demosaic_luma(&frame.jpeg, 1120, 1360);
+        }
         self.decode_preview_jpeg(&frame.jpeg, frame.is_raw_cfa())
     }
 }

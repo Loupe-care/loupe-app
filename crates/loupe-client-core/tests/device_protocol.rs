@@ -283,6 +283,62 @@ async fn wifi_loopback_session_flow() {
 }
 
 #[tokio::test]
+async fn handshake_resyncs_past_stale_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+
+        // Simulate stale mid-JPEG bytes + a stale preview packet preceding RSP_HELLO_ACK
+        let stale_tail = vec![0xFFu8, 0xD8, 0xAA, 0xBB, 0x4C, 0x55, 0x00, 0xFF, 0xD9];
+        sock.write_all(&stale_tail).await.unwrap();
+        let stale_jpeg = vec![0xFFu8, 0xD8, 0x10, 0x20, 0xFF, 0xD9];
+        let stale_hdr = PacketHeader::new(PacketType::DataPreviewMjpeg, 99, &stale_jpeg, false);
+        sock.write_all(&stale_hdr.encode()).await.unwrap();
+        sock.write_all(&stale_jpeg).await.unwrap();
+
+        let mut hdr_buf = [0u8; PKT_HEADER_LEN];
+        sock.read_exact(&mut hdr_buf).await.unwrap();
+        let hdr = PacketHeader::decode(&hdr_buf).unwrap();
+        assert_eq!(hdr.pkt_type, PacketType::CmdHello);
+        let mut pay = vec![0u8; hdr.payload_len as usize];
+        sock.read_exact(&mut pay).await.unwrap();
+
+        let ack = RspHelloAck {
+            proto_ver: LOUPE_PROTO_VERSION,
+            active_transport: WIRE_XPORT_WIFI,
+            burst_frames: 12,
+            preview_w: 272,
+            preview_h: 336,
+            cam_w: 1124,
+            cam_h: 1364,
+            fw_ver: "0.1.0".into(),
+            serial: "LOUPE-RESYNC".into(),
+        }
+        .encode();
+        let ack_hdr = PacketHeader::new(PacketType::RspHelloAck, hdr.seq, &ack, true);
+        sock.write_all(&ack_hdr.encode()).await.unwrap();
+        sock.write_all(&ack).await.unwrap();
+
+        // Wait for clean CMD_BYE on disconnect
+        let _ = sock.read_exact(&mut hdr_buf).await;
+    });
+
+    let (prev_tx, _prev_rx) = mpsc::channel(8);
+    let (evt_tx, _evt_rx) = mpsc::channel(16);
+    let session = DeviceSession::connect_wifi(&addr, prev_tx, evt_tx)
+        .await
+        .expect("handshake should resync past stale bytes");
+    assert_eq!(session.info().serial, "LOUPE-RESYNC");
+
+    session.disconnect().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires a connected STM32N6570-DK running dk-release over USB-C"]
 async fn live_dk_auth_sign_v1() {
     use loupe_client_core::crypto::{

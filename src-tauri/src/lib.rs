@@ -29,6 +29,7 @@ const LPFR_MAGIC: &[u8; 4] = b"LPFR";
 const LPFR_HEADER_LEN: usize = 12;
 const LPFR_ENCODING_JPEG: u8 = 0;
 const LPFR_ENCODING_RGBA8: u8 = 1;
+const LPFR_ENCODING_RAW8: u8 = 2;
 
 /// Pack a preview frame with a 12-byte little-endian `LPFR` header for raw binary IPC:
 /// `[0..4] "LPFR", [4..6] seq, [6] flags, [7] encoding, [8..10] width, [10..12] height, [12..] payload`.
@@ -753,6 +754,15 @@ async fn connect_device(
                         continue;
                     }
                 }
+            } else if frame.is_raw8_uncompressed() {
+                encode_lpfr_packet(
+                    frame.seq,
+                    frame.flags,
+                    LPFR_ENCODING_RAW8,
+                    1120,
+                    1360,
+                    &frame.jpeg,
+                )
             } else {
                 encode_lpfr_packet(frame.seq, frame.flags, LPFR_ENCODING_JPEG, 0, 0, &frame.jpeg)
             };

@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  PKT_FLAG_RAW8_UNCOMP,
   PKT_FLAG_RAW_CFA,
   type AiFeedbackResponse,
   type AlignmentEstimate,
@@ -68,7 +69,8 @@ export function parseLpfrFrame(
     seq,
     flags,
     isRawCfa: (flags & PKT_FLAG_RAW_CFA) !== 0,
-    encoding: enc === 1 ? "rgba8" : "jpeg",
+    isRaw8Uncompressed: (flags & PKT_FLAG_RAW8_UNCOMP) !== 0,
+    encoding: enc === 1 ? "rgba8" : enc === 2 ? "raw8" : "jpeg",
     width,
     height,
     payload: bytes.subarray(LPFR_HEADER_LEN),

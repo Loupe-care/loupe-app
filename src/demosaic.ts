@@ -265,6 +265,10 @@ export class StrategyBDemosaicRenderer {
       this.renderRgba(frame.payload, frame.width, frame.height);
       return;
     }
+    if (frame.encoding === "raw8") {
+      this.renderRaw8(frame.payload, frame.width, frame.height);
+      return;
+    }
 
     const copy = new Uint8Array(frame.payload.byteLength);
     copy.set(frame.payload);
@@ -374,6 +378,74 @@ export class StrategyBDemosaicRenderer {
 
     if (this.ctx2d) {
       this.ctx2d.drawImage(source, 0, 0);
+    }
+  }
+
+  public renderRaw8(
+    raw8: Uint8Array<ArrayBuffer>,
+    width: number,
+    height: number
+  ): void {
+    if (width <= 0 || height <= 0 || raw8.byteLength < width * height) {
+      return;
+    }
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+
+    if (this.gl && this.texture && this.vao && this.rawProgram) {
+      const gl = this.gl;
+      gl.viewport(0, 0, width, height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        width,
+        height,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        raw8
+      );
+      gl.useProgram(this.rawProgram);
+      gl.uniform1i(gl.getUniformLocation(this.rawProgram, "u_tex"), 0);
+      gl.uniform2i(gl.getUniformLocation(this.rawProgram, "u_size"), width, height);
+      gl.uniform2i(
+        gl.getUniformLocation(this.rawProgram, "u_origin"),
+        this.options.originX,
+        this.options.originY
+      );
+      gl.uniform1f(
+        gl.getUniformLocation(this.rawProgram, "u_irWeight"),
+        this.options.irSubtractWeight
+      );
+      gl.uniform1i(
+        gl.getUniformLocation(this.rawProgram, "u_gammaMode"),
+        gammaModeToInt(this.options.gammaMode)
+      );
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    if (this.ctx2d) {
+      const count = width * height;
+      const rgba = new Uint8ClampedArray(count * 4);
+      for (let i = 0; i < count; i++) {
+        const y = raw8[i];
+        const o = i * 4;
+        rgba[o] = y;
+        rgba[o + 1] = y;
+        rgba[o + 2] = y;
+        rgba[o + 3] = 255;
+      }
+      this.ctx2d.putImageData(new ImageData(rgba, width, height), 0, 0);
     }
   }
 

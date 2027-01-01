@@ -80,6 +80,7 @@ import {
   PREVIEW_RES_AUTO,
   PREVIEW_RES_BINNED_272,
   PREVIEW_RES_FULL_1120,
+  PREVIEW_RES_RAW8_1120,
   WIRE_XPORT_USB,
   WIRE_XPORT_WIFI,
   type AiFeedbackResponse,
@@ -166,7 +167,8 @@ interface ScanState {
   frameWidth: number;
   frameHeight: number;
   frameIsRawCfa: boolean;
-  frameEncoding: "jpeg" | "rgba8";
+  frameIsRaw8Lossless: boolean;
+  frameEncoding: "jpeg" | "rgba8" | "raw8";
   frameBytes: number;
   totalFrames: number;
   syntheticActive: boolean;
@@ -180,7 +182,7 @@ interface ScanState {
   guidanceEstimate: AlignmentEstimate | null;
 }
 
-type ThemeMode = "auto" | "light" | "dark";
+type ThemeMode = "light" | "dark";
 type CapturesSubTab = "archive" | "analysis" | "trends";
 
 function isMobilePlatform(): boolean {
@@ -191,19 +193,17 @@ function isMobilePlatform(): boolean {
 function loadThemeMode(): ThemeMode {
   try {
     const saved = localStorage.getItem("loupe.themeMode");
-    if (saved === "light" || saved === "dark" || saved === "auto") {
-      return saved;
+    if (saved === "dark") {
+      return "dark";
     }
   } catch {
     // ignore storage errors
   }
-  return "auto";
+  return "light";
 }
 
-function resolveTheme(mode: ThemeMode, tab: AppTab): "light" | "dark" {
-  if (mode === "light" || mode === "dark") return mode;
-  // Brand Guideline Section 5: Optical Obsidian dark canvas during Live Scan, Porcelain light otherwise.
-  return tab === "scan" ? "dark" : "light";
+function resolveTheme(mode: ThemeMode): "light" | "dark" {
+  return mode;
 }
 
 interface AppState {
@@ -364,7 +364,7 @@ const state: AppState = {
     previewEnabled: true,
     lightMode: LIGHT_MODE_WHITE_PAR,
     previewRes: PREVIEW_RES_AUTO,
-    jpegQuality: 65,
+    jpegQuality: 90,
     irSubtractWeight: 0.375,
     gammaMode: "sqrt",
     showReticle: true,
@@ -381,6 +381,7 @@ const state: AppState = {
     frameWidth: 0,
     frameHeight: 0,
     frameIsRawCfa: false,
+    frameIsRaw8Lossless: false,
     frameEncoding: "jpeg",
     frameBytes: 0,
     totalFrames: 0,
@@ -510,7 +511,8 @@ function updateScanHud(): void {
       modeChip.className = "hud-chip raw";
     } else if (s.frameIsRawCfa) {
       const eng = s.frameEncoding === "rgba8" ? "Rust CPU" : renderer?.usesWebGL2 ? "WebGL2" : "2D";
-      modeChip.textContent = `RAW-CFA · ${eng}`;
+      const prefix = s.frameIsRaw8Lossless ? "RAW8 LOSSLESS" : "RAW-CFA";
+      modeChip.textContent = `${prefix} · ${eng}`;
       modeChip.className = "hud-chip raw";
     } else {
       modeChip.textContent = "RGB JPEG";
@@ -541,13 +543,18 @@ function updateScanHud(): void {
         : "Preview streaming paused.";
     } else if (
       (s.previewRes === PREVIEW_RES_FULL_1120 ||
+        s.previewRes === PREVIEW_RES_RAW8_1120 ||
         (s.previewRes === PREVIEW_RES_AUTO && s.transportMode === "usb")) &&
       !s.frameIsRawCfa &&
       s.frameWidth <= 320
     ) {
-      streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} binned RGB (fallback from 1120×1360 — e.g. VENC 320 KB overflow on bright or high-quality scenes; try lowering JPEG quality).`;
+      streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} binned RGB (fallback from 1120×1360 — check PSRAM/VENC status or lower JPEG quality).`;
     } else {
-      const modeLabel = s.frameIsRawCfa ? "RAW-CFA" : "RGB JPEG";
+      const modeLabel = s.frameIsRaw8Lossless
+        ? "RAW8 lossless"
+        : s.frameIsRawCfa
+          ? "RAW-CFA"
+          : "RGB JPEG";
       streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} ${modeLabel}`;
     }
   }
@@ -562,11 +569,16 @@ function updateScanHud(): void {
     if (!s.hasFrame) {
       demosaicNoteEl.textContent = `Idle · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
     } else if (s.syntheticActive || s.frameIsRawCfa) {
-      demosaicNoteEl.textContent = `Active on RAW-CFA · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
+      const srcLabel = s.frameIsRaw8Lossless ? "RAW8 lossless" : "RAW-CFA";
+      demosaicNoteEl.textContent = `Active on ${srcLabel} · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
     } else {
-      demosaicNoteEl.textContent = `Bypassed — incoming ${s.frameWidth}×${s.frameHeight} RGB JPEG is already demosaiced on-device; switch to 1120 RAW-CFA or Test CFA.`;
+      demosaicNoteEl.textContent = `Bypassed — incoming ${s.frameWidth}×${s.frameHeight} RGB JPEG is already demosaiced on-device; switch to 1120 RAW-CFA, RAW8, or Test CFA.`;
     }
   }
+}
+
+function formatQualityLabel(q: number): string {
+  return q >= 100 ? "100 (Lossless RAW8)" : String(q);
 }
 
 function syncOpticsControlsDom(): void {
@@ -587,11 +599,11 @@ function syncOpticsControlsDom(): void {
   }
   const qualitySlider = document.querySelector<HTMLInputElement>("#slider-quality");
   if (qualitySlider) {
-    qualitySlider.value = String(s.jpegQuality);
+    qualitySlider.value = String(Math.max(80, Math.min(100, s.jpegQuality)));
   }
   const qualityVal = document.querySelector<HTMLSpanElement>("#val-quality");
   if (qualityVal) {
-    qualityVal.textContent = String(s.jpegQuality);
+    qualityVal.textContent = formatQualityLabel(s.jpegQuality);
   }
 }
 
@@ -741,12 +753,15 @@ async function handleIncomingPreviewFrame(frame: PreviewFramePacket): Promise<vo
   try {
     state.scan.syntheticActive = false;
     lastRawCfaFrame =
-      frame.isRawCfa && frame.encoding === "jpeg" ? frame : null;
+      frame.encoding === "raw8" || (frame.isRawCfa && frame.encoding === "jpeg")
+        ? frame
+        : null;
     await renderer.renderFrame(frame);
 
     const canvas = document.querySelector<HTMLCanvasElement>("#preview-canvas");
     state.scan.hasFrame = true;
     state.scan.frameIsRawCfa = frame.isRawCfa;
+    state.scan.frameIsRaw8Lossless = frame.isRaw8Uncompressed;
     state.scan.frameEncoding = frame.encoding;
     state.scan.frameBytes = frame.payload.byteLength;
     state.scan.frameWidth = frame.width || canvas?.width || 0;
@@ -840,6 +855,7 @@ async function handleConnectDevice(): Promise<void> {
   state.scan.totalFrames = 0;
   state.scan.fps = 0;
   state.scan.hasFrame = false;
+  state.scan.frameIsRaw8Lossless = false;
   lastRawCfaFrame = null;
   render();
 
@@ -892,6 +908,7 @@ async function handleDisconnectDevice(): Promise<void> {
   state.scan.telemetry = null;
   state.scan.fps = 0;
   state.scan.hasFrame = false;
+  state.scan.frameIsRaw8Lossless = false;
   state.scan.statusKind = "warn";
   state.scan.statusNote = "Disconnected cleanly (CMD_BYE).";
   frameBusy = false;
@@ -1024,6 +1041,7 @@ async function loadSyntheticStrategyBPattern(): Promise<void> {
   state.scan.syntheticActive = true;
   lastRawCfaFrame = null;
   state.scan.frameIsRawCfa = true;
+  state.scan.frameIsRaw8Lossless = false;
   state.scan.frameEncoding = "jpeg";
   state.scan.frameWidth = w;
   state.scan.frameHeight = h;
@@ -2003,11 +2021,7 @@ async function handleViewCaptureResults(captureId: string): Promise<void> {
   }
 }
 
-function renderThemeIcon(theme: "light" | "dark"): string {
-  return theme === "dark" ? icon("sun", 16) : icon("moon", 16);
-}
-
-function renderTopbar(activeTheme: "light" | "dark"): string {
+function renderTopbar(): string {
   const s = state.scan;
   const statusClass =
     s.connection === "connected"
@@ -2021,15 +2035,6 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
       : s.connection === "connecting"
         ? "Linking"
         : "Standby";
-
-  const themeLabel =
-    state.themeMode === "auto"
-      ? activeTheme === "dark"
-        ? "Obsidian"
-        : "Porcelain"
-      : state.themeMode === "dark"
-        ? "Dark"
-        : "Light";
 
   return `
     <header class="topbar">
@@ -2051,11 +2056,6 @@ function renderTopbar(activeTheme: "light" | "dark"): string {
           <span class="status-dot"></span>
           <span>${statusText}</span>
         </span>
-        <span class="topbar-divider" aria-hidden="true"></span>
-        <button id="btn-theme-toggle" class="theme-toggle" type="button" title="Switch light or dark theme">
-          ${renderThemeIcon(activeTheme)}
-          <span>${themeLabel}</span>
-        </button>
       </div>
     </header>
   `;
@@ -2304,6 +2304,7 @@ function renderScanView(): string {
               <span class="micro-label">Resolution</span>
               <div class="segmented">
                 <button data-res="${PREVIEW_RES_AUTO}" class="${s.previewRes === PREVIEW_RES_AUTO ? "active" : ""}" ${!connected ? "disabled" : ""}>Auto</button>
+                <button data-res="${PREVIEW_RES_RAW8_1120}" class="${s.previewRes === PREVIEW_RES_RAW8_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>RAW8</button>
                 <button data-res="${PREVIEW_RES_FULL_1120}" class="${s.previewRes === PREVIEW_RES_FULL_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>1120</button>
                 <button data-res="${PREVIEW_RES_BINNED_272}" class="${s.previewRes === PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>272</button>
               </div>
@@ -2317,14 +2318,19 @@ function renderScanView(): string {
                 <button data-light="${LIGHT_MODE_WHITE_ALL}" class="${s.lightMode === LIGHT_MODE_WHITE_ALL ? "active" : ""}" ${!connected ? "disabled" : ""}>All</button>
                 <button data-light="${LIGHT_MODE_OFF}" class="${s.lightMode === LIGHT_MODE_OFF ? "active" : ""}" ${!connected ? "disabled" : ""}>Off</button>
               </div>
+              ${
+                connected && (s.isDkBoard || s.hasTofSensor === false)
+                  ? `<div class="muted-sm">DK bring-up kit has no optical LED ring (applies on Loupe Mainboard).</div>`
+                  : ""
+              }
             </div>
 
             <div class="slider-row">
               <div class="slider-head">
                 <label for="slider-quality">JPEG quality</label>
-                <span id="val-quality" class="val">${s.jpegQuality}</span>
+                <span id="val-quality" class="val">${formatQualityLabel(s.jpegQuality)}</span>
               </div>
-              <input id="slider-quality" type="range" min="40" max="90" step="5" value="${s.jpegQuality}" ${!connected ? "disabled" : ""} />
+              <input id="slider-quality" type="range" min="80" max="100" step="1" value="${Math.max(80, Math.min(100, s.jpegQuality))}" ${!connected ? "disabled" : ""} />
             </div>
 
             <div id="stream-res-status" class="muted-sm"></div>
@@ -3419,12 +3425,11 @@ function renderSettingsView(): string {
         <div class="panel-section">
           <h3>Appearance</h3>
           <p class="subtitle">
-            Auto uses Optical Obsidian during Live Scan and Ceramic Porcelain in workspace views
+            Applies Light or Dark theme consistently across all screens, including Live Scan
           </p>
           <div class="segmented">
-            <button data-theme-mode="auto" class="${state.themeMode === "auto" ? "active" : ""}" type="button">Auto</button>
-            <button data-theme-mode="light" class="${state.themeMode === "light" ? "active" : ""}" type="button">Porcelain</button>
-            <button data-theme-mode="dark" class="${state.themeMode === "dark" ? "active" : ""}" type="button">Obsidian</button>
+            <button data-theme-mode="light" class="${state.themeMode === "light" ? "active" : ""}" type="button">Light</button>
+            <button data-theme-mode="dark" class="${state.themeMode === "dark" ? "active" : ""}" type="button">Dark</button>
           </div>
         </div>
 
@@ -3530,7 +3535,7 @@ function render(): void {
       break;
   }
 
-  const theme = resolveTheme(state.themeMode, state.tab);
+  const theme = resolveTheme(state.themeMode);
   document.documentElement.dataset.theme = theme;
   const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (themeMeta) {
@@ -3545,7 +3550,7 @@ function render(): void {
 
   root.innerHTML = `
     <div class="shell" data-theme="${theme}">
-      ${renderTopbar(theme)}
+      ${renderTopbar()}
       ${renderNav()}
       <main class="main">
         ${state.statusBanner ? `<div class="alert ok">${escapeHtml(state.statusBanner)}</div>` : ""}
@@ -3579,15 +3584,10 @@ function setThemeMode(mode: ThemeMode): void {
 }
 
 function bindEvents(): void {
-  document.querySelector("#btn-theme-toggle")?.addEventListener("click", () => {
-    const active = resolveTheme(state.themeMode, state.tab);
-    setThemeMode(active === "dark" ? "light" : "dark");
-  });
-
   document.querySelectorAll<HTMLButtonElement>("[data-theme-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.themeMode as ThemeMode;
-      if (mode === "auto" || mode === "light" || mode === "dark") {
+      if (mode === "light" || mode === "dark") {
         setThemeMode(mode);
       }
     });
@@ -3730,7 +3730,7 @@ function bindEvents(): void {
       const q = Number(qualitySlider.value);
       state.scan.jpegQuality = q;
       const lbl = document.querySelector<HTMLSpanElement>("#val-quality");
-      if (lbl) lbl.textContent = String(q);
+      if (lbl) lbl.textContent = formatQualityLabel(q);
     });
     qualitySlider?.addEventListener("change", () => {
       void pushDeviceConfig(CFG_MASK_JPEG_QUALITY, {

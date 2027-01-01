@@ -13,6 +13,8 @@ pub const PKT_FLAG_CRC32: u8 = 1 << 0;
 /// Strategy B raw-CFA preview: payload is a grayscale-Y JPEG (flat 0x80 chroma)
 /// encoding the 4x4 VD16GZ RGB-IR CFA mosaic (`1120x1360`, `y_offset = 2`).
 pub const PKT_FLAG_RAW_CFA: u8 = 1 << 1;
+/// Payload is an uncompressed bit-exact `1120x1360` 8-bit VD16GZ RGB-IR CFA mosaic.
+pub const PKT_FLAG_RAW8_UNCOMP: u8 = 1 << 2;
 
 pub const CFG_MASK_PREVIEW_ENABLED: u32 = 1 << 0;
 pub const CFG_MASK_LIGHT_MODE: u32 = 1 << 1;
@@ -25,6 +27,7 @@ pub const CFG_MASK_PREVIEW_RES: u32 = 1 << 6;
 pub const PREVIEW_RES_AUTO: u8 = 0;
 pub const PREVIEW_RES_BINNED_272: u8 = 1;
 pub const PREVIEW_RES_FULL_1120: u8 = 2;
+pub const PREVIEW_RES_RAW8_1120: u8 = 3;
 
 pub const WIRE_XPORT_NONE: u8 = 0;
 pub const WIRE_XPORT_WIFI: u8 = 1;
@@ -126,6 +129,10 @@ impl PacketHeader {
 
     pub fn is_raw_cfa(&self) -> bool {
         (self.flags & PKT_FLAG_RAW_CFA) != 0
+    }
+
+    pub fn is_raw8_uncompressed(&self) -> bool {
+        (self.flags & PKT_FLAG_RAW8_UNCOMP) != 0
     }
 
     pub fn encode(&self) -> [u8; PKT_HEADER_LEN] {

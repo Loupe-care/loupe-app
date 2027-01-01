@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::protocol::{PacketHeader, PacketType, PKT_HEADER_LEN};
+use crate::device::protocol::{PacketHeader, PacketType, LUP2_MAGIC, PKT_HEADER_LEN};
 use crate::device::usb::{UsbReader, UsbTransport, UsbWriter};
 use crate::device::wifi::{WifiReader, WifiTransport, WifiWriter};
 use crate::error::LoupeError;
@@ -90,6 +90,43 @@ impl DeviceTransport {
         }
         hdr.verify_payload_crc(&payload)?;
         Ok((hdr, payload))
+    }
+
+    /// Scan forward until a valid `LUP2` packet boundary is found, discarding any
+    /// stale tail bytes left in a USB/TCP stream from an interrupted session.
+    pub async fn recv_packet_resync(&mut self) -> Result<(PacketHeader, Vec<u8>), LoupeError> {
+        const MAX_RESYNC_PAYLOAD_LEN: u32 = 8 * 1024 * 1024;
+        let mut byte = [0u8; 1];
+
+        loop {
+            let mut win = [0u8; 4];
+            loop {
+                self.read_exact(&mut byte).await?;
+                win.rotate_left(1);
+                win[3] = byte[0];
+                if win == LUP2_MAGIC {
+                    break;
+                }
+            }
+
+            let mut raw_hdr = [0u8; PKT_HEADER_LEN];
+            raw_hdr[0..4].copy_from_slice(&LUP2_MAGIC);
+            self.read_exact(&mut raw_hdr[4..PKT_HEADER_LEN]).await?;
+
+            let hdr = match PacketHeader::decode(&raw_hdr) {
+                Ok(h) if h.payload_len <= MAX_RESYNC_PAYLOAD_LEN => h,
+                _ => continue,
+            };
+
+            let mut payload = vec![0u8; hdr.payload_len as usize];
+            if !payload.is_empty() {
+                self.read_exact(&mut payload).await?;
+            }
+            if hdr.verify_payload_crc(&payload).is_err() {
+                continue;
+            }
+            return Ok((hdr, payload));
+        }
     }
 }
 
