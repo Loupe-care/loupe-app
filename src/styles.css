@@ -19,7 +19,7 @@
   --loupe-clay-cta-hover: #944932; /* 5.75:1 on #F5F4F0 */
   --loupe-cobalt: #2b5288;
 
-  /* 6-Biomarker Spectral Data Palette (strictly for clinical/optical data) */
+  /* 6-Metric Spectral Data Palette (strictly for optical appearance data) */
   --spec-melanin: #c88a3b;
   --spec-erythema: #c85a4a;
   --spec-uv: #6e56cf;

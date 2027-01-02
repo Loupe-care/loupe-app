@@ -2,7 +2,7 @@
 
 Cross-platform Desktop (**macOS, Windows, Linux**) and Mobile (**iOS 15+, Android API 26+**) client for **Loupe** (`care.loupe.app`).
 
-Built with **Tauri v2**, a lightweight **TypeScript + Vite** frontend, and the shared headless Rust crate [`crates/loupe-client-core`](crates/loupe-client-core) (`MIT OR Apache-2.0`).
+Built with **Tauri v2**, a lightweight **TypeScript + Vite** frontend, and the shared headless Rust crate [`crates/loupe-client-core`](crates/loupe-client-core) (`AGPL-3.0`).
 
 ---
 
@@ -42,7 +42,7 @@ loupe-app/
 │       └── main.rs                   # Desktop entry point
 └── crates/
     └── loupe-client-core/            # Shared headless Rust core (zero UI deps)
-        ├── Cargo.toml                # MIT OR Apache-2.0
+        ├── Cargo.toml                # AGPL-3.0-only
         ├── src/
         │   ├── archive.rs            # .loupe archive reader & verifier
         │   ├── client.rs             # LoupeServerClient HTTP client
@@ -164,6 +164,6 @@ Output bundle: `src-tauri/gen/android/app/build/outputs/bundle/universalRelease/
 | [`Loupe-care/loupe-server`](https://github.com/Loupe-care/loupe-server) | Open-source self-hostable FastAPI backend + Docker Compose stack |
 | [loupe.care](https://loupe.care) | Product overview, documentation, and downloads |
 
-## License
+## License & Trademarks
 
-- **`crates/loupe-client-core`:** Dual-licensed under **`MIT OR Apache-2.0`**.
+Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (including `crates/loupe-client-core`) — see [`LICENSE`](LICENSE). Use of the **Loupe** name, app icons, and logos is governed by [`TRADEMARKS.md`](TRADEMARKS.md).

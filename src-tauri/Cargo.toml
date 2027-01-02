@@ -2,7 +2,8 @@
 name = "loupe-app"
 version = "0.1.0"
 description = "Loupe cross-platform Desktop + Mobile client (Tauri v2)"
-authors = ["Loupe"]
+authors = ["Artaria SAS"]
+license = "AGPL-3.0-only"
 edition = "2021"
 
 [lib]
