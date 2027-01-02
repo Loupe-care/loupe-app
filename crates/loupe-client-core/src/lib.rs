@@ -45,6 +45,8 @@ pub use device::{
     LOUPE_USB_VENDOR_IF, LOUPE_USB_VID, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO,
     PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
 };
+#[cfg(target_os = "android")]
+pub use device::usb::init_android_usb_bridge;
 pub use error::LoupeError;
 pub use lcal::{
     parse_lcal, sample_lcal_blob, LcalBlob, LcalHeader, LcalIntrinsics, LcalRadiometricBlock,

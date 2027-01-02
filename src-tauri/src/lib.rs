@@ -1720,6 +1720,31 @@ fn export_analysis_report(
     Ok(out_path.to_string_lossy().into_owned())
 }
 
+/// Platform capability metadata exposed to the frontend (used to hide USB-C UI on iOS/iPadOS).
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformInfo {
+    pub os: &'static str,
+    pub usb_supported: bool,
+}
+
+#[tauri::command]
+fn get_platform_info() -> PlatformInfo {
+    PlatformInfo {
+        os: std::env::consts::OS,
+        usb_supported: cfg!(not(target_os = "ios")),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_care_loupe_app_LoupeUsbBridge_nativeRegister(
+    env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    bridge: jni::objects::JObject<'_>,
+) {
+    let _ = loupe_client_core::init_android_usb_bridge(&env, &bridge);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1737,6 +1762,7 @@ pub fn run() {
         .manage(GuidanceManager::default())
         .manage(LocalAnalysisManager::default())
         .invoke_handler(tauri::generate_handler![
+            get_platform_info,
             connect_device,
             disconnect_device,
             set_demosaic_options,

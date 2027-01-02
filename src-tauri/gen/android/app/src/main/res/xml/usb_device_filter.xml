@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Loupe composite USB device (VID 0x1209 = 4617, PID 0xA17A = 41338) -->
+  <usb-device vendor-id="4617" product-id="41338" />
+</resources>

@@ -29,6 +29,16 @@ class MainActivity : TauriActivity() {
 
     // Start in Ceramic Porcelain light chrome to match the brand launch splash screen.
     applySystemBarTheme(isDark = false)
+
+    // Register the Android USB-C Host bridge (LUP2 vendor bulk over Interface 2).
+    LoupeUsbBridge.init(this)
+  }
+
+  override fun onDestroy() {
+    if (isFinishing) {
+      LoupeUsbBridge.shutdown()
+    }
+    super.onDestroy()
   }
 
   @SuppressLint("JavascriptInterface")

@@ -27,7 +27,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = Path(__file__).resolve().parent
 APP_DIR = SCRIPT_DIR.parent
-REPO_ROOT = APP_DIR.parents[2]
+REPO_ROOT = APP_DIR.parents[1]
 BRAND_DIR = REPO_ROOT / "01_Proof-of-Skincare_Loupe" / "brand"
 
 SVG_PRIMARY = BRAND_DIR / "loupe_logo.svg"
@@ -458,7 +458,7 @@ def build_splash(
     word_track = -0.035 * word_sz
     foot_track = 0.14 * foot_sz
 
-    _, w_top, w_bot = measure_tracked(draw, "loupe", inter_font, word_track)
+    _, w_top, w_bot = measure_tracked(draw, "Loupe", inter_font, word_track)
     word_h = w_bot - w_top
 
     total_block_h = mark_sz + gap_mark_word + word_h + gap_word_rule + rule_h
@@ -470,9 +470,9 @@ def build_splash(
     mark = mark_rgba.resize((mark_sz, mark_sz), Image.Resampling.LANCZOS)
     canvas.alpha_composite(mark, (int(round(cx - mark_sz * 0.5)), top_y))
 
-    # 2. Wordmark ("loupe", Inter Medium 500, -0.035em)
+    # 2. Wordmark ("Loupe", Inter Medium 500, -0.035em)
     y = top_y + mark_sz + gap_mark_word
-    y = draw_tracked_centered(draw, cx, y, "loupe", inter_font, word_track, hex_to_rgba(fg))
+    y = draw_tracked_centered(draw, cx, y, "Loupe", inter_font, word_track, hex_to_rgba(fg))
 
     # 3. Architectural Dermal Clay accent bar
     y += gap_word_rule

@@ -25,6 +25,7 @@ import {
   type LocalCaptureEntry,
   type LongitudinalComparisonView,
   type PackagedArchiveSummary,
+  type PlatformInfo,
   type PreviewFramePacket,
   type QueuedUpload,
   type ServerCapabilities,
@@ -85,6 +86,20 @@ declare global {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export async function getPlatformInfo(): Promise<PlatformInfo> {
+  if (isTauriRuntime()) {
+    return invoke<PlatformInfo>("get_platform_info");
+  }
+  const isAppleTouch =
+    typeof navigator !== "undefined" &&
+    (/iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+  return {
+    os: isAppleTouch ? "ios" : "web",
+    usb_supported: !isAppleTouch,
+  };
 }
 
 export async function discoverServer(

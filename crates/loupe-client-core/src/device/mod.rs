@@ -117,7 +117,7 @@ impl DeviceSession {
         preview_tx: mpsc::Sender<PreviewFrame>,
         event_tx: mpsc::Sender<DeviceEvent>,
     ) -> Result<Self, crate::error::LoupeError> {
-        let transport = DeviceTransport::Usb(usb::UsbTransport::open_first()?);
+        let transport = DeviceTransport::Usb(usb::UsbTransport::open_first_async().await?);
         Self::start(transport, preview_tx, event_tx).await
     }
 
