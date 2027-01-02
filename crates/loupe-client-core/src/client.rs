@@ -47,7 +47,9 @@ pub struct UserSummary {
     pub email: String,
     pub display_name: Option<String>,
     pub role: String,
+    #[serde(default)]
     pub subscription_tier: String,
+    #[serde(default)]
     pub subscription_status: String,
     pub created_at: String,
 }

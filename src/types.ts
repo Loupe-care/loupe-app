@@ -19,8 +19,8 @@ export interface UserSummary {
   email: string;
   display_name: string | null;
   role: string;
-  subscription_tier: string;
-  subscription_status: string;
+  subscription_tier?: string;
+  subscription_status?: string;
   created_at: string;
 }
 
@@ -276,6 +276,11 @@ export type DeviceSessionStateEvent =
   | "Disconnected"
   | "Handshaking"
   | { Connected: "Usb" | "Wifi" };
+
+export interface PlatformInfo {
+  os: string;
+  usb_supported: boolean;
+}
 
 export type AppTab = "scan" | "auth" | "devices" | "captures" | "settings";
 

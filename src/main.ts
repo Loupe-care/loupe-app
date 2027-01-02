@@ -35,6 +35,7 @@ import {
   getCloudSession,
   getGuidanceGhostPreview,
   getLocalAnalysisMapUrl,
+  getPlatformInfo,
   getResultArtifactUrl,
   inspectLocalCaptureFrames,
   isTauriRuntime,
@@ -185,9 +186,31 @@ interface ScanState {
 type ThemeMode = "light" | "dark";
 type CapturesSubTab = "archive" | "analysis" | "trends";
 
-function isMobilePlatform(): boolean {
+function isIosOrIpadOs(): boolean {
+  if (state.platformOs === "ios") return true;
   if (typeof navigator === "undefined") return false;
-  return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isUsbSupported(): boolean {
+  if (state.usbSupported === false) return false;
+  return !isIosOrIpadOs();
+}
+
+function detectInitialIos(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function detectInitialMobile(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || detectInitialIos();
 }
 
 function loadThemeMode(): ThemeMode {
@@ -210,6 +233,8 @@ interface AppState {
   tab: AppTab;
   capturesSubTab: CapturesSubTab;
   themeMode: ThemeMode;
+  platformOs: string | null;
+  usbSupported: boolean;
   profile: ServerProfile;
   authMode: "login" | "register" | "forgot";
   authUser: UserSummary | null;
@@ -279,6 +304,8 @@ const state: AppState = {
   tab: "scan",
   capturesSubTab: "archive",
   themeMode: loadThemeMode(),
+  platformOs: null,
+  usbSupported: !detectInitialIos(),
   profile: {
     serverUrl: DEFAULT_CLOUD_URL,
     email: null,
@@ -354,7 +381,7 @@ const state: AppState = {
   statusBanner: null,
   scan: {
     connection: "disconnected",
-    transportMode: isMobilePlatform() ? "wifi" : "usb",
+    transportMode: detectInitialMobile() ? "wifi" : "usb",
     wifiAddr: DEFAULT_WIFI_ADDR,
     hello: null,
     isDkBoard: false,
@@ -850,6 +877,12 @@ async function handleConnectDevice(): Promise<void> {
   state.scan.error = null;
   state.scan.statusNote = null;
   state.scan.connection = "connecting";
+  if (!isUsbSupported()) {
+    state.scan.transportMode = "wifi";
+  }
+  if (state.scan.transportMode === "wifi") {
+    state.scan.previewRes = PREVIEW_RES_AUTO;
+  }
   fpsWindowFrames = 0;
   fpsWindowStart = performance.now();
   state.scan.totalFrames = 0;
@@ -2164,7 +2197,7 @@ function renderScanView(): string {
             <p>
               ${
                 tauri
-                  ? isMobilePlatform()
+                  ? !isUsbSupported()
                     ? "Join the Loupe Wi-Fi SoftAP and connect to stream live RGB-IR preview"
                     : "Connect Loupe over USB-C or Wi-Fi SoftAP to stream live optical preview"
                   : "Web preview mode — click Test CFA to inspect the WebGL2 RGB-IR demosaic shader"
@@ -2188,13 +2221,18 @@ function renderScanView(): string {
         <!-- Connection -->
         <section class="panel-section">
           <h3>Connection</h3>
+          ${
+            isUsbSupported()
+              ? `
           <div class="segmented">
             <button data-transport="usb" class="${s.transportMode === "usb" ? "active" : ""}" ${connected || connecting ? "disabled" : ""}>USB-C</button>
             <button data-transport="wifi" class="${s.transportMode === "wifi" ? "active" : ""}" ${connected || connecting ? "disabled" : ""}>Wi-Fi SoftAP</button>
-          </div>
+          </div>`
+              : ""
+          }
 
           ${
-            s.transportMode === "wifi"
+            !isUsbSupported() || s.transportMode === "wifi"
               ? `
             <div class="field compact-field">
               <label for="wifi-addr-input">Device address</label>
@@ -2206,7 +2244,7 @@ function renderScanView(): string {
           ${
             connected
               ? `<button id="btn-disconnect" class="btn secondary full">${icon("unlink", 16)}<span>Disconnect</span></button>`
-              : `<button id="btn-connect" class="btn full" ${!tauri || connecting ? "disabled" : ""}>${icon("link", 16)}<span>${connecting ? "Connecting…" : `Connect ${s.transportMode === "usb" ? "USB-C" : "Wi-Fi"}`}</span></button>`
+              : `<button id="btn-connect" class="btn full" ${!tauri || connecting ? "disabled" : ""}>${icon("link", 16)}<span>${connecting ? "Connecting…" : `Connect ${isUsbSupported() && s.transportMode === "usb" ? "USB-C" : "Wi-Fi"}`}</span></button>`
           }
         </section>
 
@@ -2548,7 +2586,7 @@ function renderAuthView(): string {
           state.profile.authenticated
             ? `<div class="alert ok mt-md">
                 Signed in as <strong>${escapeHtml(state.authUser?.email ?? state.profile.email ?? "")}</strong>
-                ${state.authUser ? ` · ${escapeHtml(state.authUser.role)} (${escapeHtml(state.authUser.subscription_tier)})` : ""}
+                ${state.authUser ? ` · ${escapeHtml(state.authUser.role)}${state.authUser.subscription_tier ? ` (${escapeHtml(state.authUser.subscription_tier)})` : ""}` : ""}
               </div>`
             : ""
         }
@@ -2585,7 +2623,7 @@ function renderDevicesView(): string {
             <strong>Connected local instrument</strong>
             <div class="mono muted-sm">${escapeHtml(localConnected.serial)} · fw v${escapeHtml(localConnected.fw_ver)}</div>
           </div>
-          <span class="tag ok">${state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} live</span>
+          <span class="tag ok">${isUsbSupported() && state.scan.transportMode === "usb" ? "USB-C" : "Wi-Fi"} live</span>
         </div>
         ${
           state.profile.authenticated && !state.profile.localOnlyMode
@@ -3621,8 +3659,12 @@ function bindEvents(): void {
     document.querySelectorAll<HTMLButtonElement>("[data-transport]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.transport as "usb" | "wifi";
+        if (mode === "usb" && !isUsbSupported()) return;
         if (mode === state.scan.transportMode) return;
         state.scan.transportMode = mode;
+        if (mode === "wifi") {
+          state.scan.previewRes = PREVIEW_RES_AUTO;
+        }
         render();
       });
     });
@@ -4111,7 +4153,26 @@ window.addEventListener("unhandledrejection", (ev) => {
   captureAppError(ev.reason ?? new Error("Unhandled promise rejection"), "window.unhandledrejection");
 });
 
+async function hydratePlatformInfo(): Promise<void> {
+  try {
+    const info = await getPlatformInfo();
+    const prevUsb = isUsbSupported();
+    state.platformOs = info.os;
+    state.usbSupported = info.usb_supported;
+    if (!info.usb_supported) {
+      state.scan.transportMode = "wifi";
+      state.scan.previewRes = PREVIEW_RES_AUTO;
+    }
+    if (prevUsb !== isUsbSupported()) {
+      render();
+    }
+  } catch {
+    // keep UA-based defaults
+  }
+}
+
 initTelemetry();
 render();
 dismissLaunchSplash();
+void hydratePlatformInfo();
 void hydrateCloudSession();
