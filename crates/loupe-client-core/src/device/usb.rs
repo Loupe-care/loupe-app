@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use nusb::transfer::RequestBuffer;
+use nusb::transfer::{Queue, RequestBuffer};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use nusb::Interface;
 
@@ -17,19 +17,23 @@ pub const LOUPE_USB_VENDOR_IF: u8 = 0;
 pub const LOUPE_USB_EP_OUT: u8 = 0x02;
 pub const LOUPE_USB_EP_IN: u8 = 0x82;
 /// Exact multiple of 512-byte USB HS bulk MPS (matches firmware VND_TX_MAX_XFER = 64 KB)
-/// to minimize macOS IOUSBHost kernel round-trips per 1.52 MB RAW8 frame.
+/// to minimize macOS IOUSBHost kernel round-trips per frame.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const USB_READ_CHUNK: usize = 64 * 1024;
+/// Number of concurrent Bulk IN URBs kept in flight to saturate USB 2.0 HS microframes.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const USB_IN_FLIGHT: usize = 4;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbTransport {
     iface: Interface,
+    rx_queue: Queue<RequestBuffer>,
     rx_buf: VecDeque<u8>,
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbReader {
-    iface: Interface,
+    rx_queue: Queue<RequestBuffer>,
     rx_buf: VecDeque<u8>,
 }
 
@@ -57,11 +61,14 @@ impl UsbTransport {
             .map_err(|e| LoupeError::Transport(format!("USB open failed: {e}")))?;
         let iface = device
             .claim_interface(LOUPE_USB_VENDOR_IF)
-            .map_err(|e| LoupeError::Transport(format!("USB claim IF 2 failed: {e}")))?;
+            .map_err(|e| LoupeError::Transport(format!("USB claim IF 0 failed: {e}")))?;
+
+        let rx_queue = iface.bulk_in_queue(LOUPE_USB_EP_IN);
 
         Ok(Self {
             iface,
-            rx_buf: VecDeque::with_capacity(USB_READ_CHUNK),
+            rx_queue,
+            rx_buf: VecDeque::with_capacity(USB_READ_CHUNK * 2),
         })
     }
 
@@ -71,10 +78,10 @@ impl UsbTransport {
 
     pub fn into_split(self) -> (UsbReader, UsbWriter) {
         let writer = UsbWriter {
-            iface: self.iface.clone(),
+            iface: self.iface,
         };
         let reader = UsbReader {
-            iface: self.iface,
+            rx_queue: self.rx_queue,
             rx_buf: self.rx_buf,
         };
         (reader, writer)
@@ -85,14 +92,14 @@ impl UsbTransport {
     }
 
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LoupeError> {
-        read_bulk_exact(&self.iface, &mut self.rx_buf, buf).await
+        read_bulk_exact(&mut self.rx_queue, &mut self.rx_buf, buf).await
     }
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl UsbReader {
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LoupeError> {
-        read_bulk_exact(&self.iface, &mut self.rx_buf, buf).await
+        read_bulk_exact(&mut self.rx_queue, &mut self.rx_buf, buf).await
     }
 }
 
@@ -116,7 +123,7 @@ async fn write_bulk_all(iface: &Interface, data: &[u8]) -> Result<(), LoupeError
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn read_bulk_exact(
-    iface: &Interface,
+    rx_queue: &mut Queue<RequestBuffer>,
     rx_buf: &mut VecDeque<u8>,
     buf: &mut [u8],
 ) -> Result<(), LoupeError> {
@@ -141,22 +148,28 @@ async fn read_bulk_exact(
             }
         }
 
-        // Always request a full 16 KB MPS-aligned bulk IN transfer.
-        let completion = iface
-            .bulk_in(LOUPE_USB_EP_IN, RequestBuffer::new(USB_READ_CHUNK))
-            .await;
-        completion
-            .status
-            .map_err(|e| LoupeError::Transport(format!("USB bulk IN failed: {e}")))?;
-        if completion.data.is_empty() {
-            continue;
+        // Keep USB_IN_FLIGHT concurrent 64 KB Bulk IN transfers queued at all times.
+        while rx_queue.pending() < USB_IN_FLIGHT {
+            rx_queue.submit(RequestBuffer::new(USB_READ_CHUNK));
         }
-        let take = completion.data.len().min(buf.len() - written);
-        buf[written..written + take].copy_from_slice(&completion.data[..take]);
-        written += take;
-        if take < completion.data.len() {
-            rx_buf.extend(&completion.data[take..]);
+
+        let completion = rx_queue.next_complete().await;
+        let status = completion.status;
+        let data = completion.data;
+        if let Err(e) = status {
+            rx_queue.cancel_all();
+            return Err(LoupeError::Transport(format!("USB bulk IN failed: {e}")));
         }
+        if !data.is_empty() {
+            let take = data.len().min(buf.len() - written);
+            buf[written..written + take].copy_from_slice(&data[..take]);
+            written += take;
+            if take < data.len() {
+                rx_buf.extend(&data[take..]);
+            }
+        }
+        // Recycle the completed buffer immediately to avoid per-transfer heap allocations.
+        rx_queue.submit(RequestBuffer::reuse(data, USB_READ_CHUNK));
     }
     Ok(())
 }

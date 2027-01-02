@@ -19,6 +19,8 @@ pub const PKT_FLAG_RAW8_UNCOMP: u8 = 1 << 2;
 pub const PKT_FLAG_H264: u8 = 1 << 3;
 /// Marks an H.264 IDR keyframe carrying inline SPS/PPS headers.
 pub const PKT_FLAG_H264_KEYFRAME: u8 = 1 << 4;
+/// Payload is a bit-exact MVE lossless-compressed `1120x1360` 8-bit VD16GZ RGB-IR CFA mosaic.
+pub const PKT_FLAG_RAW8_LOSSLESS: u8 = 1 << 5;
 
 pub const CFG_MASK_PREVIEW_ENABLED: u32 = 1 << 0;
 pub const CFG_MASK_LIGHT_MODE: u32 = 1 << 1;
@@ -165,6 +167,10 @@ impl PacketHeader {
 
     pub fn is_h264_keyframe(&self) -> bool {
         (self.flags & PKT_FLAG_H264_KEYFRAME) != 0
+    }
+
+    pub fn is_raw8_lossless(&self) -> bool {
+        (self.flags & PKT_FLAG_RAW8_LOSSLESS) != 0
     }
 
     pub fn encode(&self) -> [u8; PKT_HEADER_LEN] {

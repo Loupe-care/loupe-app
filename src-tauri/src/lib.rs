@@ -717,13 +717,8 @@ async fn connect_device(
                 });
             }
 
-            // Pace IPC delivery: 60 fps (~16 ms) for small RGB frames (<= 64 KB),
-            // 30 fps (~33 ms) for large full-res raw-CFA frames so WebKit never backs up.
-            let min_interval = if frame.jpeg.len() <= 65_536 {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(33)
-            };
+            // Pace IPC delivery up to 60 fps (~16 ms) so WebGL2 stays fluid without backing up WebKit.
+            let min_interval = Duration::from_millis(16);
             if last_ipc_sent.elapsed() < min_interval {
                 continue;
             }
@@ -766,6 +761,21 @@ async fn connect_device(
                     672,
                     &frame.jpeg,
                 )
+            } else if frame.is_raw8_lossless() {
+                match loupe_client_core::demosaic::decode_lossless_raw8(&frame.jpeg) {
+                    Ok((w, h, raw)) => encode_lpfr_packet(
+                        frame.seq,
+                        frame.flags | loupe_client_core::device::PKT_FLAG_RAW8_UNCOMP,
+                        LPFR_ENCODING_RAW8,
+                        w as u16,
+                        h as u16,
+                        &raw,
+                    ),
+                    Err(e) => {
+                        eprintln!("[loupe-app] Lossless RAW8 decode error: {e}");
+                        continue;
+                    }
+                }
             } else if frame.is_raw8_uncompressed() {
                 encode_lpfr_packet(
                     frame.seq,

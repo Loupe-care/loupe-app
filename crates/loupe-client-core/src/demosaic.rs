@@ -503,11 +503,133 @@ impl DemosaicContext {
     /// Decode a [`PreviewFrame`], automatically checking `frame.is_raw8_uncompressed()`
     /// and `frame.is_raw_cfa()`.
     pub fn decode_preview_frame(&self, frame: &PreviewFrame) -> Result<DemosaicedImage, LoupeError> {
+        if frame.is_raw8_lossless() {
+            let (w, h, raw) = decode_lossless_raw8(&frame.jpeg)?;
+            return self.demosaic_luma(&raw, w, h);
+        }
         if frame.is_raw8_uncompressed() {
             return self.demosaic_luma(&frame.jpeg, 1120, 1360);
         }
         self.decode_preview_jpeg(&frame.jpeg, frame.is_raw_cfa())
     }
+}
+
+/// Bit-exact decoder for Cortex-M55 Helium MVE lossless-compressed RAW8 CFA frames
+/// (`LOUPE_PKT_FLAG_RAW8_LOSSLESS`: stride-4 same-channel delta + adaptive 2/3/4/8-bit blocks).
+pub fn decode_lossless_raw8(payload: &[u8]) -> Result<(usize, usize, Vec<u8>), LoupeError> {
+    if payload.len() < 4 {
+        return Err(LoupeError::ImageDecode(
+            "lossless RAW8 payload too short for 4-byte header".into(),
+        ));
+    }
+    let width = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let height = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+    if width == 0 || (width & 15) != 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(LoupeError::ImageDecode(format!(
+            "invalid lossless RAW8 dimensions: {width}x{height}"
+        )));
+    }
+
+    let blocks_per_row = width >> 4;
+    let tag_bytes = (blocks_per_row + 3) >> 2;
+    let mut out = vec![0u8; width * height];
+    let mut pos = 4usize;
+
+    #[inline(always)]
+    fn unzigzag(z: u8) -> u8 {
+        (z >> 1) ^ (0u8.wrapping_sub(z & 1))
+    }
+
+    let mut zz = [0u8; 16];
+    for y in 0..height {
+        if pos + tag_bytes > payload.len() {
+            return Err(LoupeError::ImageDecode(format!(
+                "lossless RAW8 truncated at row {y} tags"
+            )));
+        }
+        let tags = &payload[pos..pos + tag_bytes];
+        pos += tag_bytes;
+        let row_off = y * width;
+
+        for b in 0..blocks_per_row {
+            let tag = (tags[b >> 2] >> ((b & 3) * 2)) & 0x03;
+            match tag {
+                0 => {
+                    if pos + 4 > payload.len() {
+                        return Err(LoupeError::ImageDecode("lossless RAW8 truncated (2b)".into()));
+                    }
+                    let src = &payload[pos..pos + 4];
+                    pos += 4;
+                    for j in 0..4 {
+                        let v = src[j];
+                        zz[j * 4] = v & 0x03;
+                        zz[j * 4 + 1] = (v >> 2) & 0x03;
+                        zz[j * 4 + 2] = (v >> 4) & 0x03;
+                        zz[j * 4 + 3] = (v >> 6) & 0x03;
+                    }
+                }
+                1 => {
+                    if pos + 6 > payload.len() {
+                        return Err(LoupeError::ImageDecode("lossless RAW8 truncated (3b)".into()));
+                    }
+                    let w0 = (payload[pos] as u32)
+                        | ((payload[pos + 1] as u32) << 8)
+                        | ((payload[pos + 2] as u32) << 16);
+                    let w1 = (payload[pos + 3] as u32)
+                        | ((payload[pos + 4] as u32) << 8)
+                        | ((payload[pos + 5] as u32) << 16);
+                    pos += 6;
+                    for j in 0..8 {
+                        zz[j] = ((w0 >> (j * 3)) & 0x07) as u8;
+                        zz[8 + j] = ((w1 >> (j * 3)) & 0x07) as u8;
+                    }
+                }
+                2 => {
+                    if pos + 8 > payload.len() {
+                        return Err(LoupeError::ImageDecode("lossless RAW8 truncated (4b)".into()));
+                    }
+                    let src = &payload[pos..pos + 8];
+                    pos += 8;
+                    for j in 0..8 {
+                        let v = src[j];
+                        zz[j * 2] = v & 0x0F;
+                        zz[j * 2 + 1] = v >> 4;
+                    }
+                }
+                _ => {
+                    if pos + 16 > payload.len() {
+                        return Err(LoupeError::ImageDecode("lossless RAW8 truncated (8b)".into()));
+                    }
+                    zz.copy_from_slice(&payload[pos..pos + 16]);
+                    pos += 16;
+                }
+            }
+
+            let bx = b << 4;
+            if b == 0 {
+                for i in 0..4 {
+                    let pred = if y >= 4 {
+                        out[(y - 4) * width + i]
+                    } else {
+                        128u8
+                    };
+                    out[row_off + i] = pred.wrapping_add(unzigzag(zz[i]));
+                }
+                for i in 4..16 {
+                    let pred = out[row_off + i - 4];
+                    out[row_off + i] = pred.wrapping_add(unzigzag(zz[i]));
+                }
+            } else {
+                let dst = row_off + bx;
+                for i in 0..16 {
+                    let pred = out[dst + i - 4];
+                    out[dst + i] = pred.wrapping_add(unzigzag(zz[i]));
+                }
+            }
+        }
+    }
+
+    Ok((width, height, out))
 }
 
 /// Demosaic a raw-CFA grayscale plane directly into linear interleaved `[R, G, B, IR]`
