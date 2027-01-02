@@ -762,7 +762,7 @@ function updateScanHud(): void {
       const srcLabel = s.frameIsRaw8Lossless ? "RAW8 lossless" : "RAW-CFA";
       demosaicNoteEl.textContent = `Active on ${srcLabel} · ${engineLabel} · ${s.gammaMode} · IR ${s.irSubtractWeight.toFixed(3)}`;
     } else {
-      demosaicNoteEl.textContent = `Bypassed — incoming ${s.frameWidth}×${s.frameHeight} RGB JPEG is already demosaiced on-device; switch to 1120 RAW-CFA, RAW8, or Test CFA.`;
+      demosaicNoteEl.textContent = `Bypassed — incoming ${s.frameWidth}×${s.frameHeight} stream is already demosaiced on-device.`;
     }
   }
 }
@@ -2525,9 +2525,6 @@ function renderScanView(): string {
             }
           </div>
           <div class="row">
-            <button id="btn-synthetic-pattern" class="btn secondary compact" type="button">
-              ${icon("play", 14)}<span>Test CFA</span>
-            </button>
             <button id="btn-toggle-reticle" class="btn secondary compact" type="button">
               ${icon("reticle", 14)}<span>Reticle: ${s.showReticle ? "On" : "Off"}</span>
             </button>
@@ -2561,7 +2558,7 @@ function renderScanView(): string {
                   ? !isUsbSupported()
                     ? "Join the Loupe Wi-Fi SoftAP and connect to stream live RGB-IR preview"
                     : "Connect Loupe over USB-C or Wi-Fi SoftAP to stream live optical preview"
-                  : "Web preview mode — click Test CFA to inspect the WebGL2 RGB-IR demosaic shader"
+                  : "Connect a Loupe device in the desktop app to view the live optical feed"
               }
             </p>
           </div>

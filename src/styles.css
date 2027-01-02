@@ -1287,7 +1287,9 @@ code {
   z-index: 4;
 }
 
-.guidance-vector.hidden {
+.ghost-canvas.hidden,
+.guidance-vector.hidden,
+.guidance-hud.hidden {
   display: none;
 }
 
