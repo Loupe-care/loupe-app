@@ -293,7 +293,8 @@ export async function triggerBurstCapture(
 
 export async function packageBurstToLoupe(
   burstPath: string,
-  outDir?: string
+  outDir?: string,
+  allowDevSigning?: boolean
 ): Promise<PackagedArchiveSummary> {
   if (!isTauriRuntime()) {
     throw new Error("Packaging .loupe archives requires the Tauri runtime.");
@@ -301,6 +302,7 @@ export async function packageBurstToLoupe(
   return invoke<PackagedArchiveSummary>("package_burst_to_loupe", {
     burstPath,
     outDir: outDir?.trim() || null,
+    allowDevSigning: allowDevSigning ?? false,
   });
 }
 

@@ -291,21 +291,27 @@ fn append_tar_entry(
     Ok(())
 }
 
-/// Package a received `LPB1` 12-frame `BurstDump` into a signed `.loupe` `LoupeArchive`.
+/// Prepared unsigned `manifest.json` + extracted frames ready for hardware `CMD_CAPTURE_SIGN`.
+#[derive(Debug, Clone)]
+pub struct PreparedBurstManifest {
+    pub manifest: CaptureManifest,
+    pub manifest_raw: Vec<u8>,
+    pub manifest_sha256: [u8; 32],
+    pub frames: BTreeMap<String, Vec<u8>>,
+}
+
+/// Extract frames from an `LPB1` `BurstDump` and build the canonical `manifest.json` bytes + SHA-256
+/// digest for on-device hardware ECDSA P-256 signing (`CMD_CAPTURE_SIGN`).
 #[allow(clippy::too_many_arguments)]
-pub fn pack_burst_to_loupe<F>(
+pub fn prepare_burst_manifest(
     burst: &BurstDump,
-    device_cert: DeviceCert,
-    lcal_bin: Vec<u8>,
+    device_serial: &str,
+    lcal_sha256: &str,
     firmware_version: &str,
     capture_counter: u64,
     captured_at_utc: &str,
     telemetry: Telemetry,
-    sign_manifest: F,
-) -> Result<LoupeArchive, LoupeError>
-where
-    F: FnOnce(&[u8]) -> Result<Vec<u8>, LoupeError>,
-{
+) -> Result<PreparedBurstManifest, LoupeError> {
     let w = burst.header.width as usize;
     let h = burst.header.height as usize;
     let nf = burst.header.num_frames as usize;
@@ -343,25 +349,77 @@ where
 
     let manifest = CaptureManifest {
         format_version: 1,
-        device_serial: device_cert.serial.clone(),
+        device_serial: device_serial.to_string(),
         capture_counter,
         captured_at_utc: captured_at_utc.to_string(),
         firmware_version: firmware_version.to_string(),
-        lcal_sha256: device_cert.lcal_sha256.clone(),
+        lcal_sha256: lcal_sha256.to_string(),
         telemetry,
         frames: frame_entries,
     };
     let manifest_raw = serde_json::to_vec_pretty(&manifest)?;
-    let capture_sig = sign_manifest(&manifest_raw)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&manifest_raw);
+    let digest = hasher.finalize();
+    let mut manifest_sha256 = [0u8; 32];
+    manifest_sha256.copy_from_slice(&digest);
 
-    Ok(LoupeArchive {
+    Ok(PreparedBurstManifest {
         manifest,
         manifest_raw,
-        device_cert,
-        capture_sig,
-        lcal_bin: Some(lcal_bin),
+        manifest_sha256,
         frames,
     })
+}
+
+/// Assemble a `LoupeArchive` from a `PreparedBurstManifest` and a hardware-signed `capture.sig` + `DeviceCert`.
+pub fn finalize_hardware_signed_archive(
+    prepared: PreparedBurstManifest,
+    device_cert: DeviceCert,
+    capture_sig: Vec<u8>,
+    lcal_bin: Option<Vec<u8>>,
+) -> LoupeArchive {
+    LoupeArchive {
+        manifest: prepared.manifest,
+        manifest_raw: prepared.manifest_raw,
+        device_cert,
+        capture_sig,
+        lcal_bin,
+        frames: prepared.frames,
+    }
+}
+
+/// Package a received `LPB1` 12-frame `BurstDump` into a signed `.loupe` `LoupeArchive`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_burst_to_loupe<F>(
+    burst: &BurstDump,
+    device_cert: DeviceCert,
+    lcal_bin: Vec<u8>,
+    firmware_version: &str,
+    capture_counter: u64,
+    captured_at_utc: &str,
+    telemetry: Telemetry,
+    sign_manifest: F,
+) -> Result<LoupeArchive, LoupeError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, LoupeError>,
+{
+    let prepared = prepare_burst_manifest(
+        burst,
+        &device_cert.serial,
+        &device_cert.lcal_sha256,
+        firmware_version,
+        capture_counter,
+        captured_at_utc,
+        telemetry,
+    )?;
+    let capture_sig = sign_manifest(&prepared.manifest_raw)?;
+    Ok(finalize_hardware_signed_archive(
+        prepared,
+        device_cert,
+        capture_sig,
+        Some(lcal_bin),
+    ))
 }
 
 /// Read 32 OS-random bytes (falling back to hashed timestamp+PID if `/dev/urandom` is unavailable).
@@ -604,5 +662,88 @@ impl DevSigningBundle {
         }
         fs::write(out_path, zstd_bytes)?;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+
+    #[test]
+    fn hardware_signed_production_archive_verifies_offline() {
+        let ca_sk = EdSigningKey::from_bytes(&[0x42u8; 32]);
+        let ca_pk = ca_sk.verifying_key().to_bytes();
+
+        let dev_sk = P256SigningKey::from_slice(&[0x24u8; 32]).unwrap();
+        let dev_sec1 = dev_sk.verifying_key().to_encoded_point(false);
+        let lcal_sha = sha256_hex(b"factory-lcal-v1");
+
+        let mut cert = DeviceCert {
+            version: 1,
+            serial: "LOUPE-E3-000042".into(),
+            hw_rev: "Loupe-Main-RevE.3".into(),
+            mcu_uid_sha256: sha256_hex(b"stm32n657-uid-12b"),
+            pubkey_alg: "ES256".into(),
+            pubkey_b64: BASE64.encode(dev_sec1.as_bytes()),
+            lcal_version: 1,
+            lcal_sha256: lcal_sha.clone(),
+            provisioned_at: "2027-01-02T06:00:00Z".into(),
+            ca_key_id: "loupe-factory-ca-v1".into(),
+            ca_sig_b64: String::new(),
+        };
+        let canonical = canonical_cert_payload(&cert).unwrap();
+        cert.ca_sig_b64 = BASE64.encode(ca_sk.sign(&canonical).to_bytes());
+
+        // Minimal 2-frame 4x4 RAW10 burst (frame_bytes = 4*4*5/4 = 20)
+        let burst = BurstDump {
+            header: BurstHeader {
+                burst_id: 7,
+                num_frames: 2,
+                width: 4,
+                height: 4,
+                bpp_code: 10,
+                payload_sz: 40,
+                led_temp_c: 29.5,
+                tof_mm: 6.2,
+                crc32: 0,
+            },
+            crc_ok: true,
+            payload: vec![0x55u8; 40],
+        };
+        let telemetry = Telemetry {
+            temp_led_c: 29.5,
+            temp_sensor_c: 30.0,
+            tof_distance_mm: 6.2,
+            hydration_pf: 12.4,
+            battery_mv: 4050,
+        };
+
+        let prepared = prepare_burst_manifest(
+            &burst,
+            &cert.serial,
+            &lcal_sha,
+            "1.0.0",
+            15,
+            "2027-01-02T06:10:00Z",
+            telemetry,
+        )
+        .unwrap();
+
+        // Simulate MCU CMD_CAPTURE_SIGN: sign manifest_sha256 prehash -> raw 64B P1363 r||s
+        let sig: P256Signature = dev_sk.sign_prehash(&prepared.manifest_sha256).unwrap();
+        let sig_rs = sig.to_bytes().to_vec();
+        assert_eq!(sig_rs.len(), 64);
+
+        let archive = finalize_hardware_signed_archive(prepared, cert, sig_rs, None);
+        let zstd_bytes = archive.to_zstd_tar_bytes(3).unwrap();
+        let reloaded = LoupeArchive::from_bytes(&zstd_bytes).unwrap();
+        let report = reloaded.verify_offline(&ca_pk).unwrap();
+
+        assert!(report.verified);
+        assert_eq!(report.device_serial, "LOUPE-E3-000042");
+        assert_eq!(report.ca_key_id, "loupe-factory-ca-v1");
+        assert_eq!(report.capture_counter, 15);
+        assert_eq!(report.frame_count, 2);
     }
 }

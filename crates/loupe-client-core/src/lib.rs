@@ -18,8 +18,10 @@ pub mod sync_queue;
 pub mod vision;
 
 pub use archive::{
-    current_utc_rfc3339, pack_burst_to_loupe, CaptureManifest, DevSigningBundle, FrameEntry,
-    LoupeArchive, Telemetry, VerificationReport, DEV_LOCAL_CA_KEY_ID, FIRMWARE_FRAME_SPECS,
+    current_utc_rfc3339, finalize_hardware_signed_archive, pack_burst_to_loupe,
+    prepare_burst_manifest, CaptureManifest, DevSigningBundle, FrameEntry, LoupeArchive,
+    PreparedBurstManifest, Telemetry, VerificationReport, DEV_LOCAL_CA_KEY_ID,
+    FIRMWARE_FRAME_SPECS,
 };
 pub use client::{
     AiFeedbackRequest, AiFeedbackResponse, AnalysisResultSummary, AuthTokens, BodySiteSummary,
@@ -38,12 +40,14 @@ pub use demosaic::{
     DemosaicContext, DemosaicedImage, GammaMode, PixelLayout, DEFAULT_IR_SUBTRACT_WEIGHT,
 };
 pub use device::{
-    BurstDump, BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceEvent,
-    DeviceSession, DeviceSessionState, DeviceTelemetry, DeviceTransport, EvtStatus, PacketHeader,
-    PacketType, PreviewFrame, RspAuthSign, RspBurstAck, RspHelloAck, TransportKind,
-    CFG_MASK_PREVIEW_RES, DEFAULT_WIFI_ADDR, LOUPE_PROTO_VERSION, LOUPE_USB_PID,
-    LOUPE_USB_VENDOR_IF, LOUPE_USB_VID, PKT_FLAG_CRC32, PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO,
-    PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
+    BurstDump, BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdCaptureSign, CmdHello, DeviceConfig,
+    DeviceEvent, DeviceSession, DeviceSessionState, DeviceTelemetry, DeviceTransport, EvtStatus,
+    PacketHeader, PacketType, PreviewFrame, RspAuthSign, RspBurstAck, RspCaptureSign, RspHelloAck,
+    RspProvisionStatus, TransportKind, CFG_MASK_PREVIEW_RES, DEFAULT_WIFI_ADDR,
+    LOUPE_PROTO_VERSION, LOUPE_USB_PID, LOUPE_USB_VENDOR_IF, LOUPE_USB_VID, PKT_FLAG_CRC32,
+    PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
+    PROV_FLAG_HAS_CERT, PROV_FLAG_HAS_KEY, PROV_FLAG_HAS_LCAL, PROV_FLAG_HUK_WRAPPED,
+    PROV_FLAG_NOR_FLASH_OK, PROV_STATUS_OK,
 };
 #[cfg(target_os = "android")]
 pub use device::usb::init_android_usb_bridge;

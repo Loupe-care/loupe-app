@@ -56,10 +56,20 @@ pub enum PacketType {
     CmdCaptureBurst = 0x20,
     CmdAuthSign = 0x24,
     RspAuthSign = 0x25,
+    CmdCaptureSign = 0x26,
+    RspCaptureSign = 0x27,
     DataPreviewMjpeg = 0x30,
     DataBurstDump = 0x31,
     RspBurstAck = 0x32,
     EvtStatus = 0x40,
+    CmdProvisionStatus = 0x50,
+    RspProvisionStatus = 0x51,
+    CmdProvisionKeygen = 0x52,
+    RspProvisionKeygen = 0x53,
+    CmdProvisionWriteCert = 0x54,
+    RspProvisionWriteCert = 0x55,
+    CmdProvisionWriteLcal = 0x56,
+    RspProvisionWriteLcal = 0x57,
 }
 
 impl PacketType {
@@ -76,10 +86,20 @@ impl PacketType {
             0x20 => Ok(Self::CmdCaptureBurst),
             0x24 => Ok(Self::CmdAuthSign),
             0x25 => Ok(Self::RspAuthSign),
+            0x26 => Ok(Self::CmdCaptureSign),
+            0x27 => Ok(Self::RspCaptureSign),
             0x30 => Ok(Self::DataPreviewMjpeg),
             0x31 => Ok(Self::DataBurstDump),
             0x32 => Ok(Self::RspBurstAck),
             0x40 => Ok(Self::EvtStatus),
+            0x50 => Ok(Self::CmdProvisionStatus),
+            0x51 => Ok(Self::RspProvisionStatus),
+            0x52 => Ok(Self::CmdProvisionKeygen),
+            0x53 => Ok(Self::RspProvisionKeygen),
+            0x54 => Ok(Self::CmdProvisionWriteCert),
+            0x55 => Ok(Self::RspProvisionWriteCert),
+            0x56 => Ok(Self::CmdProvisionWriteLcal),
+            0x57 => Ok(Self::RspProvisionWriteLcal),
             other => Err(LoupeError::Protocol(format!(
                 "unknown LUP2 packet type: 0x{other:02X}"
             ))),
@@ -593,6 +613,253 @@ impl RspAuthSign {
             sig,
             device_cert_json,
         })
+    }
+}
+
+/// Shared provisioning / hardware-signing status codes (matches `loupe_protocol.h`).
+pub const PROV_STATUS_OK: u8 = 0;
+pub const PROV_STATUS_ERR_PARAM: u8 = 1;
+pub const PROV_STATUS_ERR_OVERFLOW: u8 = 2;
+pub const PROV_STATUS_ERR_FLASH: u8 = 3;
+pub const PROV_STATUS_ERR_CRYPTO: u8 = 4;
+pub const PROV_STATUS_ERR_NOT_PROVISIONED: u8 = 5;
+pub const PROV_STATUS_ERR_STATE: u8 = 6;
+
+/// `RSP_PROVISION_STATUS` flag bits.
+pub const PROV_FLAG_HAS_KEY: u8 = 1 << 0;
+pub const PROV_FLAG_HAS_CERT: u8 = 1 << 1;
+pub const PROV_FLAG_HAS_LCAL: u8 = 1 << 2;
+pub const PROV_FLAG_HUK_WRAPPED: u8 = 1 << 3;
+pub const PROV_FLAG_NOR_FLASH_OK: u8 = 1 << 4;
+
+/// `RSP_PROVISION_STATUS` (`0x51`): 124-byte packed little-endian status payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RspProvisionStatus {
+    pub status: u8,
+    pub flags: u8,
+    pub cert_len: u16,
+    pub lcal_len: u32,
+    pub auth_counter: u64,
+    pub mcu_uid: [u8; 12],
+    pub mcu_uid_sha256: [u8; 32],
+    pub lcal_sha256: [u8; 32],
+    pub serial: String,
+}
+
+impl RspProvisionStatus {
+    pub const LEN: usize = 124;
+
+    pub fn has_key(&self) -> bool {
+        (self.flags & PROV_FLAG_HAS_KEY) != 0
+    }
+
+    pub fn has_cert(&self) -> bool {
+        (self.flags & PROV_FLAG_HAS_CERT) != 0
+    }
+
+    pub fn has_lcal(&self) -> bool {
+        (self.flags & PROV_FLAG_HAS_LCAL) != 0
+    }
+
+    pub fn is_provisioned(&self) -> bool {
+        self.status == PROV_STATUS_OK && self.has_key() && self.has_cert() && self.has_lcal()
+    }
+
+    pub fn lcal_sha256_hex(&self) -> String {
+        hex::encode(self.lcal_sha256)
+    }
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0] = self.status;
+        out[1] = self.flags;
+        out[2..4].copy_from_slice(&self.cert_len.to_le_bytes());
+        out[4..8].copy_from_slice(&self.lcal_len.to_le_bytes());
+        out[8..16].copy_from_slice(&self.auth_counter.to_le_bytes());
+        out[16..28].copy_from_slice(&self.mcu_uid);
+        out[28..60].copy_from_slice(&self.mcu_uid_sha256);
+        out[60..92].copy_from_slice(&self.lcal_sha256);
+        copy_cstr(&mut out[92..116], &self.serial);
+        // out[116..124] reserved zeros
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::LEN {
+            return Err(LoupeError::Protocol(format!(
+                "RSP_PROVISION_STATUS payload too short: {} < {}",
+                bytes.len(),
+                Self::LEN
+            )));
+        }
+        let mut mcu_uid = [0u8; 12];
+        mcu_uid.copy_from_slice(&bytes[16..28]);
+        let mut mcu_uid_sha256 = [0u8; 32];
+        mcu_uid_sha256.copy_from_slice(&bytes[28..60]);
+        let mut lcal_sha256 = [0u8; 32];
+        lcal_sha256.copy_from_slice(&bytes[60..92]);
+
+        Ok(Self {
+            status: bytes[0],
+            flags: bytes[1],
+            cert_len: u16::from_le_bytes([bytes[2], bytes[3]]),
+            lcal_len: read_u32(&bytes[4..8]),
+            auth_counter: u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            mcu_uid,
+            mcu_uid_sha256,
+            lcal_sha256,
+            serial: read_cstr(&bytes[92..116]),
+        })
+    }
+}
+
+/// `CMD_CAPTURE_SIGN` (`0x26`): `[burst_id: u32 LE][manifest_sha256: 32B]` (36 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CmdCaptureSign {
+    pub burst_id: u32,
+    pub manifest_sha256: [u8; 32],
+}
+
+impl CmdCaptureSign {
+    pub const LEN: usize = 36;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.burst_id.to_le_bytes());
+        out[4..36].copy_from_slice(&self.manifest_sha256);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() != Self::LEN {
+            return Err(LoupeError::Protocol(format!(
+                "CMD_CAPTURE_SIGN expects {} bytes, got {}",
+                Self::LEN,
+                bytes.len()
+            )));
+        }
+        let mut manifest_sha256 = [0u8; 32];
+        manifest_sha256.copy_from_slice(&bytes[4..36]);
+        Ok(Self {
+            burst_id: read_u32(&bytes[0..4]),
+            manifest_sha256,
+        })
+    }
+}
+
+/// `RSP_CAPTURE_SIGN` (`0x27`):
+/// `[status: u8][is_provisioned: u8][cert_len: u16 LE][capture_counter: u64 LE][sig_rs: 64B][cert_json: cert_len B]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RspCaptureSign {
+    pub status: u8,
+    pub is_provisioned: bool,
+    pub capture_counter: u64,
+    pub sig_rs: Vec<u8>,
+    pub device_cert_json: String,
+}
+
+impl RspCaptureSign {
+    pub const MIN_LEN: usize = 76;
+
+    pub fn encode(&self) -> Result<Vec<u8>, LoupeError> {
+        if self.sig_rs.len() != 64 {
+            return Err(LoupeError::Protocol(format!(
+                "RSP_CAPTURE_SIGN sig_rs must be 64 bytes (r||s), got {}",
+                self.sig_rs.len()
+            )));
+        }
+        let cert_bytes = self.device_cert_json.as_bytes();
+        let cert_len = u16::try_from(cert_bytes.len()).map_err(|_| {
+            LoupeError::Protocol("RSP_CAPTURE_SIGN device_cert_json exceeds 65535 bytes".into())
+        })?;
+        let mut out = Vec::with_capacity(Self::MIN_LEN + cert_bytes.len());
+        out.push(self.status);
+        out.push(u8::from(self.is_provisioned));
+        out.extend_from_slice(&cert_len.to_le_bytes());
+        out.extend_from_slice(&self.capture_counter.to_le_bytes());
+        out.extend_from_slice(&self.sig_rs);
+        out.extend_from_slice(cert_bytes);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, LoupeError> {
+        if bytes.len() < Self::MIN_LEN {
+            return Err(LoupeError::Protocol(format!(
+                "RSP_CAPTURE_SIGN payload too short: {} < {}",
+                bytes.len(),
+                Self::MIN_LEN
+            )));
+        }
+        let status = bytes[0];
+        let is_provisioned = bytes[1] != 0;
+        let cert_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        let capture_counter = u64::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+        ]);
+        let sig_rs = bytes[12..76].to_vec();
+        if bytes.len() < Self::MIN_LEN + cert_len {
+            return Err(LoupeError::Protocol(
+                "RSP_CAPTURE_SIGN truncated device_cert_json".into(),
+            ));
+        }
+        let device_cert_json =
+            String::from_utf8(bytes[Self::MIN_LEN..Self::MIN_LEN + cert_len].to_vec()).map_err(
+                |e| LoupeError::Protocol(format!("RSP_CAPTURE_SIGN invalid UTF-8 cert JSON: {e}")),
+            )?;
+        Ok(Self {
+            status,
+            is_provisioned,
+            capture_counter,
+            sig_rs,
+            device_cert_json,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provision_status_and_capture_sign_roundtrip() {
+        let st = RspProvisionStatus {
+            status: PROV_STATUS_OK,
+            flags: PROV_FLAG_HAS_KEY | PROV_FLAG_HAS_CERT | PROV_FLAG_HAS_LCAL | PROV_FLAG_NOR_FLASH_OK,
+            cert_len: 512,
+            lcal_len: 10240,
+            auth_counter: 41,
+            mcu_uid: [0x11; 12],
+            mcu_uid_sha256: [0x22; 32],
+            lcal_sha256: [0x33; 32],
+            serial: "LOUPE-E3-000042".to_string(),
+        };
+        let encoded = st.encode();
+        assert_eq!(encoded.len(), 124);
+        let decoded = RspProvisionStatus::decode(&encoded).unwrap();
+        assert_eq!(decoded, st);
+        assert!(decoded.is_provisioned());
+
+        let cmd = CmdCaptureSign {
+            burst_id: 9,
+            manifest_sha256: [0xAB; 32],
+        };
+        let cmd_bytes = cmd.encode();
+        assert_eq!(cmd_bytes.len(), 36);
+        assert_eq!(CmdCaptureSign::decode(&cmd_bytes).unwrap(), cmd);
+
+        let rsp = RspCaptureSign {
+            status: PROV_STATUS_OK,
+            is_provisioned: true,
+            capture_counter: 42,
+            sig_rs: vec![0xCD; 64],
+            device_cert_json: r#"{"serial":"LOUPE-E3-000042"}"#.to_string(),
+        };
+        let rsp_bytes = rsp.encode().unwrap();
+        assert_eq!(rsp_bytes.len(), 76 + rsp.device_cert_json.len());
+        assert_eq!(RspCaptureSign::decode(&rsp_bytes).unwrap(), rsp);
     }
 }
 

@@ -12,14 +12,16 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 pub use protocol::{
-    BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdHello, DeviceConfig, DeviceTelemetry, EvtStatus,
-    PacketHeader, PacketType, RspAuthSign, RspBurstAck, RspHelloAck, BURST_HEADER_LEN,
-    CFG_MASK_EXPOSURE_US, CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE,
-    CFG_MASK_PREVIEW_ENABLED, CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES,
-    EVT_REASON_BURST_ABORTED, EVT_REASON_SKIN_SEAL_FAIL, EVT_REASON_THERMAL_FAULT,
-    EVT_REASON_TRANSPORT_SWITCH, LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW8_UNCOMP,
-    PKT_FLAG_RAW_CFA, PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120,
-    PREVIEW_RES_RAW8_1120,
+    BurstHeader, CmdAuthSign, CmdCaptureBurst, CmdCaptureSign, CmdHello, DeviceConfig,
+    DeviceTelemetry, EvtStatus, PacketHeader, PacketType, RspAuthSign, RspBurstAck,
+    RspCaptureSign, RspHelloAck, RspProvisionStatus, BURST_HEADER_LEN, CFG_MASK_EXPOSURE_US,
+    CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE, CFG_MASK_PREVIEW_ENABLED,
+    CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES, EVT_REASON_BURST_ABORTED,
+    EVT_REASON_SKIN_SEAL_FAIL, EVT_REASON_THERMAL_FAULT, EVT_REASON_TRANSPORT_SWITCH,
+    LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW8_UNCOMP, PKT_FLAG_RAW_CFA,
+    PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120, PREVIEW_RES_RAW8_1120,
+    PROV_FLAG_HAS_CERT, PROV_FLAG_HAS_KEY, PROV_FLAG_HAS_LCAL, PROV_FLAG_HUK_WRAPPED,
+    PROV_FLAG_NOR_FLASH_OK, PROV_STATUS_OK,
 };
 pub use transport::{DeviceTransport, TransportKind};
 pub use usb::{LOUPE_USB_PID, LOUPE_USB_VENDOR_IF, LOUPE_USB_VID};
@@ -92,6 +94,13 @@ enum SessionCmd {
     AuthSign {
         nonce: [u8; 32],
         reply: oneshot::Sender<Result<RspAuthSign, String>>,
+    },
+    ProvisionStatus {
+        reply: oneshot::Sender<Result<RspProvisionStatus, String>>,
+    },
+    CaptureSign {
+        req: CmdCaptureSign,
+        reply: oneshot::Sender<Result<RspCaptureSign, String>>,
     },
     Disconnect,
 }
@@ -245,6 +254,42 @@ impl DeviceSession {
             .map_err(|_| "device session dropped reply".to_string())?
     }
 
+    /// Query the connected device's factory provisioning state (`CMD_PROVISION_STATUS`).
+    pub async fn provision_status(&self) -> Result<RspProvisionStatus, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::ProvisionStatus { reply: reply_tx })
+            .await
+            .map_err(|_| "device session closed".to_string())?;
+        tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .map_err(|_| "device provision status timed out".to_string())?
+            .map_err(|_| "device session dropped reply".to_string())?
+    }
+
+    /// Request on-device ECDSA P-256 hardware signing of `SHA256(manifest.json)` (`CMD_CAPTURE_SIGN`).
+    pub async fn sign_capture_manifest(
+        &self,
+        burst_id: u32,
+        manifest_sha256: [u8; 32],
+    ) -> Result<RspCaptureSign, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::CaptureSign {
+                req: CmdCaptureSign {
+                    burst_id,
+                    manifest_sha256,
+                },
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "device session closed".to_string())?;
+        tokio::time::timeout(Duration::from_secs(10), reply_rx)
+            .await
+            .map_err(|_| "device capture manifest signing timed out".to_string())?
+            .map_err(|_| "device session dropped reply".to_string())?
+    }
+
     pub async fn disconnect(&self) {
         let _ = self.cmd_tx.send(SessionCmd::Disconnect).await;
     }
@@ -277,6 +322,8 @@ async fn run_session_loop(
     let mut pending_cfg: Option<oneshot::Sender<Result<DeviceConfig, String>>> = None;
     let mut pending_burst: Option<oneshot::Sender<Result<BurstDump, String>>> = None;
     let mut pending_auth: Option<oneshot::Sender<Result<RspAuthSign, String>>> = None;
+    let mut pending_prov_status: Option<oneshot::Sender<Result<RspProvisionStatus, String>>> = None;
+    let mut pending_capture_sign: Option<oneshot::Sender<Result<RspCaptureSign, String>>> = None;
     let mut missed_pings: u8 = 0;
 
     loop {
@@ -338,6 +385,21 @@ async fn run_session_loop(
                         }
                         pending_auth = Some(reply);
                     }
+                    SessionCmd::ProvisionStatus { reply } => {
+                        if let Err(e) = writer.send_packet(PacketType::CmdProvisionStatus, seq, &[], false).await {
+                            let _ = reply.send(Err(e.to_string()));
+                            break;
+                        }
+                        pending_prov_status = Some(reply);
+                    }
+                    SessionCmd::CaptureSign { req, reply } => {
+                        let raw = req.encode();
+                        if let Err(e) = writer.send_packet(PacketType::CmdCaptureSign, seq, &raw, true).await {
+                            let _ = reply.send(Err(e.to_string()));
+                            break;
+                        }
+                        pending_capture_sign = Some(reply);
+                    }
                     SessionCmd::Disconnect => {
                         let _ = tokio::time::timeout(
                             Duration::from_millis(300),
@@ -376,6 +438,18 @@ async fn run_session_loop(
                     PacketType::RspAuthSign => {
                         let parsed = RspAuthSign::decode(&payload).map_err(|e| e.to_string());
                         if let Some(reply) = pending_auth.take() {
+                            let _ = reply.send(parsed);
+                        }
+                    }
+                    PacketType::RspProvisionStatus => {
+                        let parsed = RspProvisionStatus::decode(&payload).map_err(|e| e.to_string());
+                        if let Some(reply) = pending_prov_status.take() {
+                            let _ = reply.send(parsed);
+                        }
+                    }
+                    PacketType::RspCaptureSign => {
+                        let parsed = RspCaptureSign::decode(&payload).map_err(|e| e.to_string());
+                        if let Some(reply) = pending_capture_sign.take() {
                             let _ = reply.send(parsed);
                         }
                     }
@@ -453,6 +527,12 @@ async fn run_session_loop(
         let _ = reply.send(Err("disconnected".into()));
     }
     if let Some(reply) = pending_auth.take() {
+        let _ = reply.send(Err("disconnected".into()));
+    }
+    if let Some(reply) = pending_prov_status.take() {
+        let _ = reply.send(Err("disconnected".into()));
+    }
+    if let Some(reply) = pending_capture_sign.take() {
         let _ = reply.send(Err("disconnected".into()));
     }
     let _ = event_tx

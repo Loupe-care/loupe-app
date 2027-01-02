@@ -13,13 +13,14 @@ use loupe_client_core::analysis::{
 };
 use loupe_client_core::vision::{AlignmentEstimate, GuidanceTracker, ReferenceFingerprint};
 use loupe_client_core::{
-    current_utc_rfc3339, now_unix_secs, AiFeedbackRequest, AiFeedbackResponse, BodySiteSummary,
+    current_utc_rfc3339, finalize_hardware_signed_archive, now_unix_secs, prepare_burst_manifest,
+    AiFeedbackRequest, AiFeedbackResponse, BodySiteSummary, BurstDump, BurstHeader,
     CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig, DemosaicContext,
     DevSigningBundle, DeviceCert, DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession,
     DeviceSummary, GammaMode, LoupeArchive, LoupeError, LoupeServerClient, PixelLayout,
-    PreviewFrame, QueuedUpload, RspHelloAck, ServerCapabilities, UploadQueue, UserSummary,
-    VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR,
-    DEV_LOCAL_CA_KEY_ID,
+    PreviewFrame, QueuedUpload, RspHelloAck, ServerCapabilities, Telemetry, UploadQueue,
+    UserSummary, VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL,
+    DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID, PROV_STATUS_OK,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -918,6 +919,9 @@ pub struct PackagedArchiveSummary {
     pub ca_pubkey_hex: String,
     pub ca_pubkey_b64: String,
     pub verified: bool,
+    /// `"hardware_production"` for MCU hardware-signed archives, or `"dev_local_fallback"` for DK/bench mode.
+    pub signing_mode: String,
+    pub is_dev_signed: bool,
 }
 
 fn load_dev_ca_pubkey_if_present(dev_identity_dir: &Path) -> Option<[u8; 32]> {
@@ -926,26 +930,151 @@ fn load_dev_ca_pubkey_if_present(dev_identity_dir: &Path) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-/// Package an `LPB1` burst file into a signed, zstd-compressed `.loupe` archive
-/// using the local dev identity (`ca_key_id = "loupe-dev-local-ca"`).
+/// Package an `LPB1` burst file into a signed, zstd-compressed `.loupe` archive.
+///
+/// Production devices ALWAYS sign on-device via `CMD_PROVISION_STATUS` + `CMD_CAPTURE_SIGN`,
+/// embedding the real Factory-CA-signed `device_cert.json` and raw 64B P1363 `capture.sig`
+/// verified against `DEFAULT_FACTORY_CA_PUBKEY`.
+///
+/// `DevSigningBundle` (`ca_key_id = "loupe-dev-local-ca"`) is strictly gated behind
+/// `allow_dev_signing = Some(true)` and ONLY permitted when no provisioned production device
+/// is connected (e.g. STM32N6570-DK / unprovisioned bench unit).
 #[tauri::command]
 async fn package_burst_to_loupe(
     burst_path: String,
     out_dir: Option<String>,
+    allow_dev_signing: Option<bool>,
+    device_mgr: State<'_, DeviceManager>,
     paths: State<'_, AppPaths>,
 ) -> Result<PackagedArchiveSummary, String> {
     let bpath = PathBuf::from(burst_path.trim());
     let dir = resolve_captures_dir(out_dir.as_deref(), &paths.captures_dir);
     let dev_identity_dir = paths.dev_identity_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let raw = fs::read(&bpath).map_err(|e| format!("failed to read {}: {e}", bpath.display()))?;
-        if raw.len() < 32 {
-            return Err("burst file too short".to_string());
+    let allow_dev = allow_dev_signing.unwrap_or(false);
+
+    // 1. Read & decode LPB1 burst file
+    let raw = fs::read(&bpath).map_err(|e| format!("failed to read {}: {e}", bpath.display()))?;
+    if raw.len() < 32 {
+        return Err("burst file too short".to_string());
+    }
+    let hdr = BurstHeader::decode(&raw[..32]).map_err(|e| e.to_string())?;
+    let burst_payload = raw[32..].to_vec();
+
+    // 2. Check whether a live Loupe device is connected and factory-provisioned
+    let live_hw_attempt: Option<Result<(loupe_client_core::RspProvisionStatus, String), String>> = {
+        let guard = device_mgr.session.lock().await;
+        if let Some(session) = guard.as_ref() {
+            let fw_ver = session.info().fw_ver.clone();
+            Some(session.provision_status().await.map(|st| (st, fw_ver)))
+        } else {
+            None
         }
-        let hdr = loupe_client_core::BurstHeader::decode(&raw[..32]).map_err(|e| e.to_string())?;
+    };
+
+    if let Some(Ok((prov_status, fw_ver))) = live_hw_attempt {
+        if prov_status.is_provisioned() {
+            // Production hardware-signed path (NEVER silently falls back to DevSigningBundle)
+            let burst = BurstDump {
+                header: hdr,
+                crc_ok: true,
+                payload: burst_payload,
+            };
+            let telemetry = Telemetry {
+                temp_led_c: hdr.led_temp_c,
+                temp_sensor_c: hdr.led_temp_c,
+                tof_distance_mm: hdr.tof_mm,
+                hydration_pf: 0.0,
+                battery_mv: 4000,
+            };
+            let next_counter = prov_status.auth_counter.saturating_add(1);
+            let captured_at = current_utc_rfc3339();
+            let fw_str = if fw_ver.is_empty() { "1.0.0" } else { fw_ver.as_str() };
+            let prepared = prepare_burst_manifest(
+                &burst,
+                &prov_status.serial,
+                &prov_status.lcal_sha256_hex(),
+                fw_str,
+                next_counter,
+                &captured_at,
+                telemetry,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let sign_rsp = {
+                let guard = device_mgr.session.lock().await;
+                let session = guard
+                    .as_ref()
+                    .ok_or_else(|| "Loupe device disconnected before CMD_CAPTURE_SIGN".to_string())?;
+                session
+                    .sign_capture_manifest(hdr.burst_id, prepared.manifest_sha256)
+                    .await?
+            };
+
+            if sign_rsp.status != PROV_STATUS_OK {
+                return Err(format!(
+                    "device CMD_CAPTURE_SIGN failed with status {}",
+                    sign_rsp.status
+                ));
+            }
+            if !sign_rsp.is_provisioned {
+                return Err("device reported unprovisioned during CMD_CAPTURE_SIGN".to_string());
+            }
+            let device_cert: DeviceCert = serde_json::from_str(&sign_rsp.device_cert_json)
+                .map_err(|e| format!("invalid device_cert.json from hardware: {e}"))?;
+            if device_cert.ca_key_id == DEV_LOCAL_CA_KEY_ID {
+                return Err("refusing dev-local CA certificate on provisioned production signing path".to_string());
+            }
+
+            let archive = finalize_hardware_signed_archive(
+                prepared,
+                device_cert,
+                sign_rsp.sig_rs,
+                None,
+            );
+            let report = archive
+                .verify_offline(&DEFAULT_FACTORY_CA_PUBKEY)
+                .map_err(|e| format!("hardware-signed .loupe verification failed: {e}"))?;
+            let zstd_bytes = archive.to_zstd_tar_bytes(3).map_err(|e| e.to_string())?;
+
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let ts = captured_at.replace([':', '-'], "");
+            let filename = format!("capture_{ts}_{:06}.loupe", report.capture_counter);
+            let out_path = dir.join(&filename);
+            fs::write(&out_path, &zstd_bytes).map_err(|e| e.to_string())?;
+            let size_bytes = zstd_bytes.len() as u64;
+
+            return Ok(PackagedArchiveSummary {
+                archive_path: out_path.to_string_lossy().to_string(),
+                filename,
+                size_bytes,
+                device_serial: report.device_serial,
+                capture_counter: report.capture_counter,
+                frame_count: report.frame_count,
+                ca_key_id: report.ca_key_id,
+                ca_pubkey_hex: hex::encode(DEFAULT_FACTORY_CA_PUBKEY),
+                ca_pubkey_b64: BASE64_STANDARD.encode(DEFAULT_FACTORY_CA_PUBKEY),
+                verified: report.verified,
+                signing_mode: "hardware_production".to_string(),
+                is_dev_signed: false,
+            });
+        } else if !allow_dev {
+            return Err(format!(
+                "Connected device (serial='{}') is not factory-provisioned. Production .loupe packaging requires a provisioned device, or enable explicit Dev/DK mode (allow_dev_signing=true).",
+                prov_status.serial
+            ));
+        }
+    } else if !allow_dev {
+        return Err(
+            "No provisioned Loupe device connected for hardware signing. Connect a provisioned device or enable explicit Dev/DK mode (allow_dev_signing=true)."
+                .to_string(),
+        );
+    }
+
+    // 3. Explicit Dev/DK fallback path (only reachable when allow_dev_signing == true and device is unprovisioned/offline)
+    tokio::task::spawn_blocking(move || {
         let mut bundle = DevSigningBundle::load_or_create(
             dev_identity_dir,
-            "LOUPE-REVD-0001",
+            "LOUPE-DK-DEV",
             "STM32N6570-DK",
             hdr.width as u32,
             hdr.height as u32,
@@ -954,10 +1083,10 @@ async fn package_burst_to_loupe(
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let ts = current_utc_rfc3339().replace([':', '-'], "");
         let peek_counter = hdr.burst_id;
-        let filename = format!("capture_{ts}_{peek_counter:06}.loupe");
+        let filename = format!("capture_{ts}_{peek_counter:06}_dev.loupe");
         let out_path = dir.join(&filename);
         let report = bundle
-            .package_burst_file(&bpath, &out_path, "0.1.0")
+            .package_burst_file(&bpath, &out_path, "0.1.0-dev")
             .map_err(|e| e.to_string())?;
         let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
         Ok(PackagedArchiveSummary {
@@ -971,6 +1100,8 @@ async fn package_burst_to_loupe(
             ca_pubkey_hex: bundle.ca_pubkey_hex(),
             ca_pubkey_b64: bundle.ca_pubkey_b64(),
             verified: report.verified,
+            signing_mode: "dev_local_fallback".to_string(),
+            is_dev_signed: true,
         })
     })
     .await

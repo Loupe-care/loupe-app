@@ -190,6 +190,8 @@ export interface PackagedArchiveSummary {
   ca_pubkey_hex: string;
   ca_pubkey_b64: string;
   verified: boolean;
+  signing_mode: "hardware_production" | "dev_local_fallback";
+  is_dev_signed: boolean;
 }
 
 export const PKT_FLAG_RAW_CFA = 1 << 1;
