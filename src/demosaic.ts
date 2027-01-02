@@ -525,6 +525,7 @@ export class StrategyBDemosaicRenderer {
         error: (err: DOMException) => {
           console.error("[loupe-app] WebCodecs H.264 decode error:", err);
           this.h264GotKeyframe = false;
+          this.h264Decoder = null;
         },
       });
       decoder.configure({
@@ -534,6 +535,10 @@ export class StrategyBDemosaicRenderer {
         optimizeForLatency: true,
       });
       this.h264Decoder = decoder;
+    }
+
+    if (this.h264Decoder.state !== "configured") {
+      return;
     }
 
     if (!this.h264GotKeyframe) {

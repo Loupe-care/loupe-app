@@ -734,6 +734,15 @@ def main() -> int:
                 img = ios_master.resize((sz, sz), Image.Resampling.LANCZOS)
             img.save(IOS_ICONS_DIR / fname, format="PNG", optimize=True)
 
+        # Keep the generated Xcode Asset Catalog in sync if `tauri ios init` has been run
+        xcode_appicon = APP_DIR / "src-tauri" / "gen" / "apple" / "Assets.xcassets" / "AppIcon.appiconset"
+        if xcode_appicon.is_dir():
+            for fname, _ in ios_specs:
+                shutil.copy2(IOS_ICONS_DIR / fname, xcode_appicon / fname)
+            for base in ("AppIcon-20x20@2x", "AppIcon-29x29@2x", "AppIcon-40x40@2x"):
+                if (xcode_appicon / f"{base}-1.png").exists():
+                    shutil.copy2(IOS_ICONS_DIR / f"{base}.png", xcode_appicon / f"{base}-1.png")
+
         # 4. Android Launcher + Adaptive Icons
         android_densities = {
             "mipmap-mdpi": (48, 108),

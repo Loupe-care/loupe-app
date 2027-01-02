@@ -2031,6 +2031,15 @@ pub fn run() {
             app.manage(paths);
             app.manage(cloud);
             app.manage(upload_queue);
+            #[cfg(target_os = "ios")]
+            std::thread::spawn(|| {
+                // Trigger iOS's Local Network permission prompt upfront on first launch
+                // instead of interrupting the first live SoftAP stream.
+                if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                    let _ = sock.send_to(&[0u8], "10.19.96.1:5050");
+                    let _ = sock.send_to(&[0u8], "224.0.0.251:5353");
+                }
+            });
             Ok(())
         })
         .manage(DeviceManager::default())

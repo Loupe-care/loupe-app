@@ -20,7 +20,7 @@ pub struct WifiWriter(OwnedWriteHalf);
 
 impl WifiTransport {
     pub async fn connect(addr: &str) -> Result<Self, LoupeError> {
-        let stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+        let stream = tokio::time::timeout(Duration::from_secs(8), connect_tcp(addr))
             .await
             .map_err(|_| LoupeError::Transport(format!("Wi-Fi connect timeout to {addr}")))?
             .map_err(|e| LoupeError::Transport(format!("Wi-Fi connect to {addr} failed: {e}")))?;
@@ -66,4 +66,49 @@ impl WifiWriter {
             .await
             .map_err(|e| LoupeError::Transport(format!("Wi-Fi write failed: {e}")))
     }
+}
+
+#[cfg(target_os = "ios")]
+async fn connect_tcp(addr: &str) -> std::io::Result<TcpStream> {
+    use std::net::SocketAddr;
+    use std::os::fd::AsRawFd;
+    use tokio::net::TcpSocket;
+
+    if let Ok(SocketAddr::V4(v4)) = addr.parse::<SocketAddr>() {
+        if v4.ip().is_private() || v4.ip().is_link_local() {
+            let sock = TcpSocket::new_v4()?;
+            let fd = sock.as_raw_fd();
+            // Bind directly to Wi-Fi interface (en0) so iOS Connectivity Assist / Cellular / VPN
+            // cannot hijack or drop the no-internet SoftAP TCP session.
+            let ifindex = unsafe { libc::if_nametoindex(b"en0\0".as_ptr() as *const libc::c_char) };
+            if ifindex != 0 {
+                let _ = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_BOUND_IF,
+                        &ifindex as *const libc::c_uint as *const libc::c_void,
+                        std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+                    )
+                };
+            }
+            let one: libc::c_int = 1;
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_KEEPALIVE,
+                    &one as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            return sock.connect(SocketAddr::V4(v4)).await;
+        }
+    }
+    TcpStream::connect(addr).await
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn connect_tcp(addr: &str) -> std::io::Result<TcpStream> {
+    TcpStream::connect(addr).await
 }

@@ -1989,6 +1989,7 @@ dependencies = [
  "hex",
  "jni",
  "jpeg-decoder",
+ "libc",
  "nusb",
  "p256",
  "png 0.17.16",

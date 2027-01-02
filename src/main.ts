@@ -71,7 +71,6 @@ import {
   type DemosaicGammaMode,
 } from "./demosaic";
 import {
-  CFG_MASK_JPEG_QUALITY,
   CFG_MASK_LIGHT_MODE,
   CFG_MASK_PREVIEW_ENABLED,
   CFG_MASK_PREVIEW_RES,
@@ -436,7 +435,7 @@ const state: AppState = {
     previewEnabled: true,
     lightMode: LIGHT_MODE_WHITE_PAR,
     previewRes: PREVIEW_RES_AUTO,
-    jpegQuality: 90,
+    jpegQuality: 100,
     irSubtractWeight: 0.375,
     gammaMode: "sqrt",
     showReticle: true,
@@ -692,15 +691,16 @@ function updateScanHud(): void {
     } else if (s.syntheticActive) {
       modeChip.textContent = "TEST CFA · WebGL2";
       modeChip.className = "hud-chip raw";
+    } else if (s.frameEncoding === "h264") {
+      modeChip.textContent = "H.264 · WebCodecs";
+      modeChip.className = "hud-chip rgb";
     } else if (s.frameIsRawCfa) {
       const eng =
         s.frameEncoding === "rgba8"
           ? "Rust CPU"
-          : s.frameEncoding === "h264"
-            ? "WebCodecs H.264"
-            : renderer?.usesWebGL2
-              ? "WebGL2"
-              : "2D";
+          : renderer?.usesWebGL2
+            ? "WebGL2"
+            : "2D";
       const prefix = s.frameIsRaw8Lossless ? "RAW8 LOSSLESS" : "RAW-CFA";
       modeChip.textContent = `${prefix} · ${eng}`;
       modeChip.className = "hud-chip raw";
@@ -740,11 +740,13 @@ function updateScanHud(): void {
     ) {
       streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} binned RGB (fallback from 1120×1360 — check PSRAM/VENC status or lower JPEG quality).`;
     } else {
-      const modeLabel = s.frameIsRaw8Lossless
-        ? "RAW8 lossless"
-        : s.frameIsRawCfa
-          ? "RAW-CFA"
-          : "RGB JPEG";
+      const modeLabel = s.frameEncoding === "h264"
+        ? "H.264"
+        : s.frameIsRaw8Lossless
+          ? "RAW8 lossless"
+          : s.frameIsRawCfa
+            ? "RAW-CFA"
+            : "RGB JPEG";
       streamResEl.textContent = `Streaming ${s.frameWidth}×${s.frameHeight} ${modeLabel}`;
     }
   }
@@ -767,10 +769,6 @@ function updateScanHud(): void {
   }
 }
 
-function formatQualityLabel(q: number): string {
-  return q >= 100 ? "100 (Lossless RAW8)" : String(q);
-}
-
 function syncOpticsControlsDom(): void {
   const s = state.scan;
   const prevEnChk = document.querySelector<HTMLInputElement>("#chk-preview-en");
@@ -786,14 +784,6 @@ function syncOpticsControlsDom(): void {
   const lightLabel = document.querySelector<HTMLSpanElement>("#label-light-mode");
   if (lightLabel) {
     lightLabel.textContent = `Illumination · ${lightModeLabel(s.lightMode)}`;
-  }
-  const qualitySlider = document.querySelector<HTMLInputElement>("#slider-quality");
-  if (qualitySlider) {
-    qualitySlider.value = String(Math.max(80, Math.min(100, s.jpegQuality)));
-  }
-  const qualityVal = document.querySelector<HTMLSpanElement>("#val-quality");
-  if (qualityVal) {
-    qualityVal.textContent = formatQualityLabel(s.jpegQuality);
   }
 }
 
@@ -2702,9 +2692,7 @@ function renderScanView(): string {
             <div class="control-group">
               <span class="micro-label">Resolution</span>
               <div class="segmented">
-                <button data-res="${PREVIEW_RES_AUTO}" class="${s.previewRes === PREVIEW_RES_AUTO ? "active" : ""}" ${!connected ? "disabled" : ""}>Auto</button>
-                <button data-res="${PREVIEW_RES_RAW8_1120}" class="${s.previewRes === PREVIEW_RES_RAW8_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>RAW8</button>
-                <button data-res="${PREVIEW_RES_FULL_1120}" class="${s.previewRes === PREVIEW_RES_FULL_1120 ? "active" : ""}" ${!connected ? "disabled" : ""}>1120</button>
+                <button data-res="${PREVIEW_RES_AUTO}" class="${s.previewRes !== PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>560 (Half)</button>
                 <button data-res="${PREVIEW_RES_BINNED_272}" class="${s.previewRes === PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>272</button>
               </div>
             </div>
@@ -2726,20 +2714,6 @@ function renderScanView(): string {
                   : ""
               }
             </div>
-
-            ${
-              s.transportMode !== "usb"
-                ? `
-            <div class="slider-row">
-              <div class="slider-head">
-                <label for="slider-quality">Stream quality</label>
-                <span id="val-quality" class="val">${formatQualityLabel(s.jpegQuality)}</span>
-              </div>
-              <input id="slider-quality" type="range" min="80" max="95" step="1" value="${Math.max(80, Math.min(95, s.jpegQuality))}" ${!connected ? "disabled" : ""} />
-            </div>
-            `
-                : ""
-            }
 
             <div id="stream-res-status" class="muted-sm"></div>
           </div>
@@ -4372,19 +4346,6 @@ function bindEvents(): void {
         state.scan.lightMode = mode;
         syncOpticsControlsDom();
         void pushDeviceConfig(CFG_MASK_LIGHT_MODE, { light_mode: mode });
-      });
-    });
-
-    const qualitySlider = document.querySelector<HTMLInputElement>("#slider-quality");
-    qualitySlider?.addEventListener("input", () => {
-      const q = Number(qualitySlider.value);
-      state.scan.jpegQuality = q;
-      const lbl = document.querySelector<HTMLSpanElement>("#val-quality");
-      if (lbl) lbl.textContent = formatQualityLabel(q);
-    });
-    qualitySlider?.addEventListener("change", () => {
-      void pushDeviceConfig(CFG_MASK_JPEG_QUALITY, {
-        jpeg_quality: Number(qualitySlider.value),
       });
     });
 
