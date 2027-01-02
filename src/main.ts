@@ -2588,6 +2588,9 @@ function renderScanView(): string {
               <input id="chk-preview-en" type="checkbox" ${s.previewEnabled ? "checked" : ""} ${!connected ? "disabled" : ""} />
             </label>
 
+            ${
+              s.transportMode !== "usb"
+                ? `
             <div class="control-group">
               <span class="micro-label">Resolution</span>
               <div class="segmented">
@@ -2597,6 +2600,9 @@ function renderScanView(): string {
                 <button data-res="${PREVIEW_RES_BINNED_272}" class="${s.previewRes === PREVIEW_RES_BINNED_272 ? "active" : ""}" ${!connected ? "disabled" : ""}>272</button>
               </div>
             </div>
+            `
+                : ""
+            }
 
             <div class="control-group">
               <span id="label-light-mode" class="micro-label">Illumination · ${lightModeLabel(s.lightMode)}</span>
@@ -2613,13 +2619,19 @@ function renderScanView(): string {
               }
             </div>
 
+            ${
+              s.transportMode !== "usb"
+                ? `
             <div class="slider-row">
               <div class="slider-head">
-                <label for="slider-quality">JPEG quality</label>
+                <label for="slider-quality">Stream quality</label>
                 <span id="val-quality" class="val">${formatQualityLabel(s.jpegQuality)}</span>
               </div>
-              <input id="slider-quality" type="range" min="80" max="100" step="1" value="${Math.max(80, Math.min(100, s.jpegQuality))}" ${!connected ? "disabled" : ""} />
+              <input id="slider-quality" type="range" min="80" max="95" step="1" value="${Math.max(80, Math.min(95, s.jpegQuality))}" ${!connected ? "disabled" : ""} />
             </div>
+            `
+                : ""
+            }
 
             <div id="stream-res-status" class="muted-sm"></div>
           </div>
