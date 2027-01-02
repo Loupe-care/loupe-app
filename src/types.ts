@@ -235,7 +235,7 @@ export const WIRE_XPORT_NONE = 0;
 export const WIRE_XPORT_WIFI = 1;
 export const WIRE_XPORT_USB = 2;
 
-export type PreviewFrameEncoding = "jpeg" | "rgba8" | "raw8" | "raw8_lossless" | "h264";
+export type PreviewFrameEncoding = "jpeg" | "rgba8" | "raw8" | "h264";
 
 export interface PreviewFramePacket {
   seq: number;

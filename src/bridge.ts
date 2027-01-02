@@ -75,16 +75,7 @@ export function parseLpfrFrame(
     isRawCfa: (flags & PKT_FLAG_RAW_CFA) !== 0,
     isRaw8Uncompressed: (flags & PKT_FLAG_RAW8_UNCOMP) !== 0,
     isH264Keyframe: (flags & PKT_FLAG_H264_KEYFRAME) !== 0,
-    encoding:
-      enc === 1
-        ? "rgba8"
-        : enc === 2
-          ? "raw8"
-          : enc === 3
-            ? "h264"
-            : enc === 4
-              ? "raw8_lossless"
-              : "jpeg",
+    encoding: enc === 1 ? "rgba8" : enc === 2 ? "raw8" : enc === 3 ? "h264" : "jpeg",
     width,
     height,
     payload: bytes.subarray(LPFR_HEADER_LEN),

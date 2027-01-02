@@ -33,7 +33,6 @@ const LPFR_ENCODING_JPEG: u8 = 0;
 const LPFR_ENCODING_RGBA8: u8 = 1;
 const LPFR_ENCODING_RAW8: u8 = 2;
 const LPFR_ENCODING_H264: u8 = 3;
-const LPFR_ENCODING_RAW8_LOSSLESS: u8 = 4;
 
 /// Pack a preview frame with a 12-byte little-endian `LPFR` header for raw binary IPC:
 /// `[0..4] "LPFR", [4..6] seq, [6] flags, [7] encoding, [8..10] width, [10..12] height, [12..] payload`.
@@ -763,14 +762,20 @@ async fn connect_device(
                     &frame.jpeg,
                 )
             } else if frame.is_raw8_lossless() {
-                encode_lpfr_packet(
-                    frame.seq,
-                    frame.flags | loupe_client_core::device::PKT_FLAG_RAW8_UNCOMP,
-                    LPFR_ENCODING_RAW8_LOSSLESS,
-                    1120,
-                    1360,
-                    &frame.jpeg,
-                )
+                match loupe_client_core::demosaic::decode_lossless_raw8(&frame.jpeg) {
+                    Ok((w, h, raw)) => encode_lpfr_packet(
+                        frame.seq,
+                        frame.flags | loupe_client_core::device::PKT_FLAG_RAW8_UNCOMP,
+                        LPFR_ENCODING_RAW8,
+                        w as u16,
+                        h as u16,
+                        &raw,
+                    ),
+                    Err(e) => {
+                        eprintln!("[loupe-app] Lossless RAW8 decode error: {e}");
+                        continue;
+                    }
+                }
             } else if frame.is_raw8_uncompressed() {
                 encode_lpfr_packet(
                     frame.seq,

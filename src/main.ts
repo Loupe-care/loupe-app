@@ -178,7 +178,7 @@ interface ScanState {
   frameHeight: number;
   frameIsRawCfa: boolean;
   frameIsRaw8Lossless: boolean;
-  frameEncoding: "jpeg" | "rgba8" | "raw8" | "raw8_lossless" | "h264";
+  frameEncoding: "jpeg" | "rgba8" | "raw8" | "h264";
   frameBytes: number;
   totalFrames: number;
   syntheticActive: boolean;
@@ -943,9 +943,7 @@ async function handleIncomingPreviewFrame(frame: PreviewFramePacket): Promise<vo
   try {
     state.scan.syntheticActive = false;
     lastRawCfaFrame =
-      frame.encoding === "raw8" ||
-      frame.encoding === "raw8_lossless" ||
-      (frame.isRawCfa && frame.encoding === "jpeg")
+      frame.encoding === "raw8" || (frame.isRawCfa && frame.encoding === "jpeg")
         ? frame
         : null;
     await renderer.renderFrame(frame);
