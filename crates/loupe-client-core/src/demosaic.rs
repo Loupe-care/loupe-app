@@ -606,24 +606,35 @@ pub fn decode_lossless_raw8(payload: &[u8]) -> Result<(usize, usize, Vec<u8>), L
             }
 
             let bx = b << 4;
+            let has_up4 = y >= 4;
+            let up4_row = if has_up4 { (y - 4) * width } else { 0 };
             if b == 0 {
                 for i in 0..4 {
-                    let pred = if y >= 4 {
-                        out[(y - 4) * width + i]
-                    } else {
-                        128u8
-                    };
+                    let pred = if has_up4 { out[up4_row + i] } else { 128u8 };
                     out[row_off + i] = pred.wrapping_add(unzigzag(zz[i]));
                 }
                 for i in 4..16 {
-                    let pred = out[row_off + i - 4];
+                    let left = out[row_off + i - 4];
+                    let pred = if has_up4 {
+                        ((left as u16 + out[up4_row + i] as u16) >> 1) as u8
+                    } else {
+                        left
+                    };
                     out[row_off + i] = pred.wrapping_add(unzigzag(zz[i]));
                 }
             } else {
                 let dst = row_off + bx;
-                for i in 0..16 {
-                    let pred = out[dst + i - 4];
-                    out[dst + i] = pred.wrapping_add(unzigzag(zz[i]));
+                if has_up4 {
+                    let up = up4_row + bx;
+                    for i in 0..16 {
+                        let pred = ((out[dst + i - 4] as u16 + out[up + i] as u16) >> 1) as u8;
+                        out[dst + i] = pred.wrapping_add(unzigzag(zz[i]));
+                    }
+                } else {
+                    for i in 0..16 {
+                        let pred = out[dst + i - 4];
+                        out[dst + i] = pred.wrapping_add(unzigzag(zz[i]));
+                    }
                 }
             }
         }

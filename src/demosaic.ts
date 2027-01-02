@@ -219,6 +219,7 @@ export class StrategyBDemosaicRenderer {
   private h264Decoder: VideoDecoder | null = null;
   private h264GotKeyframe = false;
   private h264TsUs = 0;
+  private raw8Scratch: Uint8Array<ArrayBuffer> | null = null;
 
   constructor(canvas: HTMLCanvasElement, options?: DemosaicRenderOptions) {
     this.canvas = canvas;
@@ -270,6 +271,10 @@ export class StrategyBDemosaicRenderer {
     }
     if (frame.encoding === "raw8") {
       this.renderRaw8(frame.payload, frame.width, frame.height);
+      return;
+    }
+    if (frame.encoding === "raw8_lossless") {
+      this.renderRaw8Lossless(frame.payload);
       return;
     }
     if (frame.encoding === "h264") {
@@ -503,6 +508,113 @@ export class StrategyBDemosaicRenderer {
       const imageData = new ImageData(clamped, width, height);
       this.ctx2d.putImageData(imageData, 0, 0);
     }
+  }
+
+  private renderRaw8Lossless(payload: Uint8Array<ArrayBuffer>): void {
+    const len = payload.byteLength;
+    if (len < 4) return;
+    const width = payload[0] | (payload[1] << 8);
+    const height = payload[2] | (payload[3] << 8);
+    if (width === 0 || (width & 15) !== 0 || height === 0 || width > 4096 || height > 4096) {
+      return;
+    }
+    const needed = width * height;
+    if (!this.raw8Scratch || this.raw8Scratch.byteLength !== needed) {
+      this.raw8Scratch = new Uint8Array(new ArrayBuffer(needed));
+    }
+    const out = this.raw8Scratch;
+    const blocksPerRow = width >> 4;
+    const tagBytes = (blocksPerRow + 3) >> 2;
+    let pos = 4;
+
+    for (let y = 0; y < height; y++) {
+      if (pos + tagBytes > len) return;
+      const tagBase = pos;
+      pos += tagBytes;
+      const rowOff = y * width;
+      const hasUp4 = y >= 4;
+      const up4Row = hasUp4 ? (y - 4) * width : 0;
+
+      for (let b = 0; b < blocksPerRow; b++) {
+        const tag = (payload[tagBase + (b >> 2)] >> ((b & 3) * 2)) & 3;
+        const bx = b << 4;
+        const dst = rowOff + bx;
+
+        // Decode 16 zigzag residuals directly into `out[dst..dst+16]` as temporary storage
+        if (tag === 0) {
+          if (pos + 4 > len) return;
+          for (let j = 0; j < 4; j++) {
+            const v = payload[pos++];
+            const o = dst + (j << 2);
+            out[o] = v & 3;
+            out[o + 1] = (v >> 2) & 3;
+            out[o + 2] = (v >> 4) & 3;
+            out[o + 3] = (v >> 6) & 3;
+          }
+        } else if (tag === 1) {
+          if (pos + 6 > len) return;
+          const w0 = payload[pos] | (payload[pos + 1] << 8) | (payload[pos + 2] << 16);
+          const w1 = payload[pos + 3] | (payload[pos + 4] << 8) | (payload[pos + 5] << 16);
+          pos += 6;
+          for (let j = 0; j < 8; j++) {
+            out[dst + j] = (w0 >>> (j * 3)) & 7;
+            out[dst + 8 + j] = (w1 >>> (j * 3)) & 7;
+          }
+        } else if (tag === 2) {
+          if (pos + 8 > len) return;
+          for (let j = 0; j < 8; j++) {
+            const v = payload[pos++];
+            const o = dst + (j << 1);
+            out[o] = v & 15;
+            out[o + 1] = v >> 4;
+          }
+        } else {
+          if (pos + 16 > len) return;
+          out.set(payload.subarray(pos, pos + 16), dst);
+          pos += 16;
+        }
+
+        // Unzigzag + 2-D same-channel prediction in place
+        if (b === 0) {
+          for (let i = 0; i < 4; i++) {
+            const z = out[dst + i];
+            const d = (z >>> 1) ^ -(z & 1);
+            const pred = hasUp4 ? out[up4Row + i] : 128;
+            out[dst + i] = (pred + d) & 255;
+          }
+          if (hasUp4) {
+            for (let i = 4; i < 16; i++) {
+              const z = out[dst + i];
+              const d = (z >>> 1) ^ -(z & 1);
+              const pred = (out[dst + i - 4] + out[up4Row + i]) >> 1;
+              out[dst + i] = (pred + d) & 255;
+            }
+          } else {
+            for (let i = 4; i < 16; i++) {
+              const z = out[dst + i];
+              const d = (z >>> 1) ^ -(z & 1);
+              out[dst + i] = (out[dst + i - 4] + d) & 255;
+            }
+          }
+        } else if (hasUp4) {
+          const up = up4Row + bx;
+          for (let i = 0; i < 16; i++) {
+            const z = out[dst + i];
+            const d = (z >>> 1) ^ -(z & 1);
+            const pred = (out[dst + i - 4] + out[up + i]) >> 1;
+            out[dst + i] = (pred + d) & 255;
+          }
+        } else {
+          for (let i = 0; i < 16; i++) {
+            const z = out[dst + i];
+            const d = (z >>> 1) ^ -(z & 1);
+            out[dst + i] = (out[dst + i - 4] + d) & 255;
+          }
+        }
+      }
+    }
+
+    this.renderRaw8(out, width, height);
   }
 
   private renderH264(frame: PreviewFramePacket): void {
