@@ -2752,29 +2752,12 @@ function renderScanView(): string {
             <span class="fold-chevron">${icon("chevronDown", 16)}</span>
           </summary>
           <div class="fold-body">
-            <div class="control-group">
-              <span class="micro-label">Engine</span>
-              <div class="segmented">
-                <button data-engine="gpu" class="${!s.demosaicInRust ? "active" : ""}" ${!tauri || connecting ? "disabled" : ""}>WebGL2 GPU</button>
-                <button data-engine="rust" class="${s.demosaicInRust ? "active" : ""}" ${!tauri || connecting ? "disabled" : ""}>Rust CPU</button>
-              </div>
-            </div>
-
-            <div class="control-group">
-              <span class="micro-label">Gamma curve</span>
-              <div class="segmented">
-                <button data-gamma="sqrt" class="${s.gammaMode === "sqrt" ? "active" : ""}">Sqrt</button>
-                <button data-gamma="srgb" class="${s.gammaMode === "srgb" ? "active" : ""}">sRGB</button>
-                <button data-gamma="linear" class="${s.gammaMode === "linear" ? "active" : ""}">Linear</button>
-              </div>
-            </div>
-
             <div class="slider-row">
               <div class="slider-head">
                 <label for="slider-ir">IR subtraction</label>
                 <span id="val-ir" class="val">${s.irSubtractWeight.toFixed(3)}</span>
               </div>
-              <input id="slider-ir" type="range" min="0" max="0.75" step="0.025" value="${s.irSubtractWeight}" />
+              <input id="slider-ir" type="range" min="0" max="1" step="0.025" value="${s.irSubtractWeight}" />
             </div>
 
             <div id="demosaic-status-note" class="muted-sm"></div>
@@ -4402,36 +4385,6 @@ function bindEvents(): void {
     qualitySlider?.addEventListener("change", () => {
       void pushDeviceConfig(CFG_MASK_JPEG_QUALITY, {
         jpeg_quality: Number(qualitySlider.value),
-      });
-    });
-
-    document.querySelectorAll<HTMLButtonElement>("[data-engine]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const engine = btn.dataset.engine;
-        state.scan.demosaicInRust = engine === "rust";
-        document
-          .querySelectorAll("[data-engine]")
-          .forEach((b) => b.classList.toggle("active", b === btn));
-        void setDemosaicOptions({ demosaicInRust: state.scan.demosaicInRust });
-        updateScanHud();
-      });
-    });
-
-    document.querySelectorAll<HTMLButtonElement>("[data-gamma]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const gamma = btn.dataset.gamma as DemosaicGammaMode;
-        state.scan.gammaMode = gamma;
-        renderer?.setOptions({ gammaMode: gamma });
-        void setDemosaicOptions({ gammaMode: gamma });
-        document
-          .querySelectorAll("[data-gamma]")
-          .forEach((b) => b.classList.toggle("active", b === btn));
-        updateScanHud();
-        if (state.scan.syntheticActive) {
-          void loadSyntheticStrategyBPattern();
-        } else if (!state.scan.demosaicInRust && lastRawCfaFrame && renderer) {
-          void renderer.renderFrame(lastRawCfaFrame);
-        }
       });
     });
 

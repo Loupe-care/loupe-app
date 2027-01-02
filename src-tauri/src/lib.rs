@@ -123,7 +123,7 @@ impl DeviceManager {
                 }
                 if let Some(weight) = ir_subtract_weight {
                     cfg.ir_subtract_weight = if weight.is_finite() {
-                        weight.clamp(0.0, 0.75)
+                        weight.clamp(0.0, 1.0)
                     } else {
                         return Err("ir_subtract_weight must be finite".to_string());
                     };
