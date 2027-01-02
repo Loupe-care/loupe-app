@@ -61,3 +61,10 @@ pub enum LoupeError {
     #[error("Image decode/demosaic error: {0}")]
     ImageDecode(String),
 }
+
+impl LoupeError {
+    /// Returns `true` when the server rejected the request with HTTP `401 Unauthorized`.
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::ServerError { status: 401, .. })
+    }
+}

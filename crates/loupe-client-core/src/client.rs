@@ -280,6 +280,11 @@ impl LoupeServerClient {
         &self.base_url
     }
 
+    /// Current bearer access token, if set.
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
+    }
+
     fn endpoint(&self, path: &str) -> Result<Url, LoupeError> {
         let trimmed = path.trim_start_matches('/');
         Ok(self.base_url.join(trimmed)?)
@@ -800,5 +805,85 @@ mod tests {
         let results: CaptureResultsResponse = serde_json::from_str(results_raw).unwrap();
         assert_eq!(results.results[0].status, "completed");
         assert_eq!(results.results[0].metrics_json["erythema_index"], 0.42);
+    }
+
+    #[test]
+    fn unauthorized_error_helper_detects_401() {
+        let err_401 = LoupeError::ServerError {
+            status: 401,
+            body: r#"{"detail":"Token expired"}"#.into(),
+        };
+        assert!(err_401.is_unauthorized());
+
+        let err_403 = LoupeError::ServerError {
+            status: 403,
+            body: r#"{"detail":"Forbidden"}"#.into(),
+        };
+        assert!(!err_403.is_unauthorized());
+    }
+
+    #[tokio::test]
+    async fn refresh_tokens_rotates_bearer_and_retries_after_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let (status_line, body) = if first_line.starts_with("POST /api/v1/auth/refresh ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"access_token":"fresh-access","refresh_token":"fresh-refresh","token_type":"bearer","expires_in":3600}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/auth/me ")
+                    && (req.contains("authorization: Bearer fresh-access")
+                        || req.contains("Authorization: Bearer fresh-access"))
+                {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"id":"11111111-1111-1111-1111-111111111111","email":"alice@loupe.care","display_name":"Alice","role":"user","subscription_tier":"free","subscription_status":"none","created_at":"2026-12-30T00:00:00Z"}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 401 Unauthorized",
+                        r#"{"detail":"Token expired"}"#,
+                    )
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut client = LoupeServerClient::new(format!("http://{addr}"))
+            .unwrap()
+            .with_auth_token("expired-access");
+
+        // Initial call fails with 401 Unauthorized
+        let err = client.get_me().await.unwrap_err();
+        assert!(err.is_unauthorized());
+
+        // Refresh rotates both access and refresh tokens
+        let rotated = client.refresh_tokens("old-refresh").await.unwrap();
+        assert_eq!(rotated.access_token, "fresh-access");
+        assert_eq!(rotated.refresh_token.as_deref(), Some("fresh-refresh"));
+        assert_eq!(client.auth_token(), Some("fresh-access"));
+
+        // Retried call succeeds with the rotated access token
+        let me = client.get_me().await.unwrap();
+        assert_eq!(me.email, "alice@loupe.care");
+
+        server.await.unwrap();
     }
 }

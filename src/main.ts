@@ -19,10 +19,17 @@ import {
 } from "./telemetry";
 import {
   analyzeLocalCapture,
+  authDeleteAccount,
+  authDeletePasskey,
+  authExportData,
   authForgotPassword,
   authLogin,
   authLogout,
+  authMfaStatus,
   authRegister,
+  authTotpConfirm,
+  authTotpDisable,
+  authTotpSetup,
   claimConnectedDevice,
   compareLocalCaptures,
   connectDevice,
@@ -103,10 +110,12 @@ import {
   type LocalAnalysisSummary,
   type LocalCaptureEntry,
   type LongitudinalComparisonView,
+  type MfaStatusResponse,
   type PreviewFramePacket,
   type QueuedUpload,
   type ServerCapabilities,
   type ServerProfile,
+  type TotpSetupResponse,
   type TrendRangeDays,
   type UserSummary,
   type VerificationReport,
@@ -241,6 +250,24 @@ interface AppState {
   authError: string | null;
   authNotice: string | null;
   authBusy: boolean;
+  authMfaRequired: boolean;
+  authTotpCode: string;
+  mfaStatus: MfaStatusResponse | null;
+  mfaLoading: boolean;
+  mfaBusy: boolean;
+  mfaError: string | null;
+  mfaNotice: string | null;
+  totpSetup: TotpSetupResponse | null;
+  totpConfirmCode: string;
+  totpBackupCodes: string[] | null;
+  totpDisablePassword: string;
+  totpDisableCode: string;
+  gdprExportBusy: boolean;
+  gdprNotice: string | null;
+  gdprError: string | null;
+  deleteAccountConfirm: boolean;
+  deleteAccountPassword: string;
+  deleteAccountBusy: boolean;
   aiQuestion: string;
   aiByoKey: string;
   aiBusy: boolean;
@@ -317,6 +344,24 @@ const state: AppState = {
   authError: null,
   authNotice: null,
   authBusy: false,
+  authMfaRequired: false,
+  authTotpCode: "",
+  mfaStatus: null,
+  mfaLoading: false,
+  mfaBusy: false,
+  mfaError: null,
+  mfaNotice: null,
+  totpSetup: null,
+  totpConfirmCode: "",
+  totpBackupCodes: null,
+  totpDisablePassword: "",
+  totpDisableCode: "",
+  gdprExportBusy: false,
+  gdprNotice: null,
+  gdprError: null,
+  deleteAccountConfirm: false,
+  deleteAccountPassword: "",
+  deleteAccountBusy: false,
   aiQuestion: "",
   aiByoKey: "",
   aiBusy: false,
@@ -1592,6 +1637,7 @@ async function refreshCloudData(): Promise<void> {
     handleRefreshBodySites(),
     handleRefreshCloudCaptures(),
     handleRefreshUploadQueue(),
+    handleRefreshMfaStatus(),
   ]);
 }
 
@@ -1829,12 +1875,14 @@ async function handleRequestAiFeedback(): Promise<void> {
 async function handleAuthSubmit(
   email: string,
   password: string,
-  displayName?: string
+  displayName?: string,
+  totpCode?: string
 ): Promise<void> {
   state.authBusy = true;
   state.authError = null;
   state.authNotice = null;
   state.statusBanner = null;
+  state.profile.email = email;
   render();
 
   try {
@@ -1845,18 +1893,27 @@ async function handleAuthSubmit(
     const sess =
       state.authMode === "register"
         ? await authRegister(state.profile.serverUrl, email, password, displayName)
-        : await authLogin(state.profile.serverUrl, email, password);
+        : await authLogin(state.profile.serverUrl, email, password, totpCode);
     state.profile.serverUrl = sess.server_url;
     state.profile.authenticated = sess.authenticated;
     state.authUser = sess.user;
     state.profile.email = sess.user?.email ?? email;
+    state.authMfaRequired = false;
+    state.authTotpCode = "";
     state.statusBanner =
       state.authMode === "register"
         ? `Account created and signed in as ${state.profile.email}.`
         : `Signed in as ${state.profile.email}.`;
     await refreshCloudData();
   } catch (err) {
-    state.authError = errorMessage(err, "Authentication failed.");
+    const msg = errorMessage(err, "Authentication failed.");
+    if (
+      state.authMode === "login" &&
+      /mfa code required|authenticator or backup code/i.test(msg)
+    ) {
+      state.authMfaRequired = true;
+    }
+    state.authError = msg;
   } finally {
     state.authBusy = false;
     render();
@@ -1893,22 +1950,208 @@ function artifactLabel(name: string): string {
   }
 }
 
+function clearSignedInState(): void {
+  revokeArtifactUrls();
+  state.profile.authenticated = false;
+  state.authUser = null;
+  state.authMfaRequired = false;
+  state.authTotpCode = "";
+  state.cloudDevices = [];
+  state.bodySites = [];
+  state.cloudSiteFilterId = "";
+  state.cloudCaptures = [];
+  state.selectedResults = null;
+  state.mfaStatus = null;
+  state.mfaError = null;
+  state.mfaNotice = null;
+  state.totpSetup = null;
+  state.totpConfirmCode = "";
+  state.totpBackupCodes = null;
+  state.totpDisablePassword = "";
+  state.totpDisableCode = "";
+  state.gdprError = null;
+  state.gdprNotice = null;
+  state.deleteAccountConfirm = false;
+  state.deleteAccountPassword = "";
+}
+
 async function handleAuthLogout(): Promise<void> {
   try {
     await authLogout();
   } catch {
     // ignore
   }
-  revokeArtifactUrls();
-  state.profile.authenticated = false;
-  state.authUser = null;
-  state.cloudDevices = [];
-  state.bodySites = [];
-  state.cloudSiteFilterId = "";
-  state.cloudCaptures = [];
-  state.selectedResults = null;
+  clearSignedInState();
   state.statusBanner = "Signed out.";
   render();
+}
+
+async function handleRefreshMfaStatus(): Promise<void> {
+  if (!state.profile.authenticated || state.profile.localOnlyMode) return;
+  state.mfaLoading = true;
+  state.mfaError = null;
+  render();
+  try {
+    state.mfaStatus = await authMfaStatus();
+  } catch (err) {
+    state.mfaError = errorMessage(err, "Failed to load MFA status.");
+  } finally {
+    state.mfaLoading = false;
+    render();
+  }
+}
+
+async function handleStartTotpSetup(): Promise<void> {
+  state.mfaBusy = true;
+  state.mfaError = null;
+  state.mfaNotice = null;
+  state.totpBackupCodes = null;
+  render();
+  try {
+    state.totpSetup = await authTotpSetup();
+    state.totpConfirmCode = "";
+  } catch (err) {
+    state.mfaError = errorMessage(err, "Failed to start TOTP setup.");
+  } finally {
+    state.mfaBusy = false;
+    render();
+  }
+}
+
+function handleCancelTotpSetup(): void {
+  state.totpSetup = null;
+  state.totpConfirmCode = "";
+  state.mfaError = null;
+  render();
+}
+
+async function handleConfirmTotpSetup(code: string): Promise<void> {
+  const trimmed = code.trim();
+  if (!trimmed) {
+    state.mfaError = "Enter the 6-digit code from your authenticator app.";
+    render();
+    return;
+  }
+  state.mfaBusy = true;
+  state.mfaError = null;
+  state.mfaNotice = null;
+  render();
+  try {
+    const res = await authTotpConfirm(trimmed);
+    state.totpSetup = null;
+    state.totpConfirmCode = "";
+    state.totpBackupCodes = Array.isArray(res.backup_codes) ? res.backup_codes : [];
+    state.mfaNotice = "Authenticator app (TOTP) is now enabled. Save your backup codes below.";
+    await handleRefreshMfaStatus();
+  } catch (err) {
+    state.mfaError = errorMessage(err, "Failed to confirm TOTP setup.");
+  } finally {
+    state.mfaBusy = false;
+    render();
+  }
+}
+
+async function handleDisableTotp(password: string, code: string): Promise<void> {
+  if (!password) {
+    state.mfaError = "Enter your account password to disable TOTP.";
+    render();
+    return;
+  }
+  if (!code.trim()) {
+    state.mfaError = "Enter a current 6-digit TOTP code or backup code to disable TOTP.";
+    render();
+    return;
+  }
+  state.mfaBusy = true;
+  state.mfaError = null;
+  state.mfaNotice = null;
+  render();
+  try {
+    const detail = await authTotpDisable(password, code.trim());
+    state.totpDisablePassword = "";
+    state.totpDisableCode = "";
+    state.totpBackupCodes = null;
+    state.mfaNotice = detail || "Authenticator OTP disabled.";
+    await handleRefreshMfaStatus();
+  } catch (err) {
+    state.mfaError = errorMessage(err, "Failed to disable TOTP.");
+  } finally {
+    state.mfaBusy = false;
+    render();
+  }
+}
+
+async function handleRevokePasskey(passkeyId: string, label: string): Promise<void> {
+  const confirmed = window.confirm(
+    `Revoke passkey "${label}"? You will no longer be able to sign in with it.`
+  );
+  if (!confirmed) return;
+  state.mfaBusy = true;
+  state.mfaError = null;
+  state.mfaNotice = null;
+  render();
+  try {
+    const detail = await authDeletePasskey(passkeyId);
+    state.mfaNotice = detail || `Revoked passkey "${label}".`;
+    await handleRefreshMfaStatus();
+  } catch (err) {
+    state.mfaError = errorMessage(err, "Failed to revoke passkey.");
+  } finally {
+    state.mfaBusy = false;
+    render();
+  }
+}
+
+async function handleExportMyData(): Promise<void> {
+  state.gdprExportBusy = true;
+  state.gdprError = null;
+  state.gdprNotice = null;
+  render();
+  try {
+    const data = await authExportData();
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const filename = `loupe-account-export-${stamp}.json`;
+    const saved = await exportAnalysisReport(filename, JSON.stringify(data, null, 2));
+    state.gdprNotice = `Account data exported to ${saved}`;
+  } catch (err) {
+    state.gdprError = errorMessage(err, "Failed to export account data.");
+  } finally {
+    state.gdprExportBusy = false;
+    render();
+  }
+}
+
+async function handleDeleteMyAccount(password: string): Promise<void> {
+  if (!state.deleteAccountConfirm) {
+    state.gdprError = "Check the confirmation box before permanently deleting your account.";
+    render();
+    return;
+  }
+  if (!password) {
+    state.gdprError = "Enter your account password to confirm permanent deletion.";
+    render();
+    return;
+  }
+  const confirmed = window.confirm(
+    "Permanently delete your Loupe account, captures, body sites, and passkeys? This cannot be undone."
+  );
+  if (!confirmed) return;
+
+  state.deleteAccountBusy = true;
+  state.gdprError = null;
+  state.gdprNotice = null;
+  render();
+  try {
+    const detail = await authDeleteAccount(password);
+    clearSignedInState();
+    state.profile.email = null;
+    state.statusBanner = detail || "Account and associated captures have been permanently deleted.";
+  } catch (err) {
+    state.gdprError = errorMessage(err, "Failed to delete account.");
+  } finally {
+    state.deleteAccountBusy = false;
+    render();
+  }
 }
 
 async function handleRefreshCloudDevices(): Promise<void> {
@@ -2415,6 +2658,233 @@ function renderScanView(): string {
   `;
 }
 
+function renderAccountSecurityAndGdprSection(): string {
+  if (!state.profile.authenticated || state.profile.localOnlyMode) {
+    return "";
+  }
+  const mfa = state.mfaStatus;
+  const totpEnabled = Boolean(mfa?.totp_enabled);
+  const passkeys = mfa?.passkeys ?? [];
+
+  return `
+    <div class="grid-2 mt-lg">
+      <section class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;">
+          <div>
+            <h2>Two-factor authentication &amp; passkeys</h2>
+            <p class="subtitle">Protect your Loupe account with an authenticator app (TOTP) or WebAuthn passkeys.</p>
+          </div>
+          <button id="mfa-refresh-btn" class="btn secondary compact" type="button" ${state.mfaLoading || state.mfaBusy ? "disabled" : ""}>
+            ${icon("refresh", 14)}<span>${state.mfaLoading ? "Loading…" : "Refresh"}</span>
+          </button>
+        </div>
+
+        <div class="kv-grid mt-md">
+          <div>
+            <span class="k">Authenticator (TOTP)</span>
+            <span class="v">
+              <span class="tag ${totpEnabled ? "ok" : ""}">${totpEnabled ? "Enabled" : "Disabled"}</span>
+            </span>
+          </div>
+          <div>
+            <span class="k">Backup codes left</span>
+            <span class="v">${totpEnabled ? String(mfa?.backup_codes_remaining ?? 0) : "—"}</span>
+          </div>
+          <div>
+            <span class="k">Passkeys</span>
+            <span class="v">${passkeys.length}</span>
+          </div>
+        </div>
+
+        ${state.mfaNotice ? `<div class="alert ok mt-md">${escapeHtml(state.mfaNotice)}</div>` : ""}
+        ${state.mfaError ? `<div class="alert err mt-md">${escapeHtml(state.mfaError)}</div>` : ""}
+
+        ${
+          state.totpBackupCodes && state.totpBackupCodes.length > 0
+            ? `
+          <div class="alert warn mt-md">
+            <strong>Save your one-time backup codes</strong>
+            <div class="muted-sm mt-sm">Each code can be used once if you lose access to your authenticator app.</div>
+            <pre class="mono mt-sm" style="white-space:pre-wrap;word-break:break-all;margin:8px 0;">${escapeHtml(state.totpBackupCodes.join("  "))}</pre>
+            <div class="row mt-sm">
+              <button id="totp-copy-backup-btn" class="btn secondary compact" type="button">Copy backup codes</button>
+              <button id="totp-dismiss-backup-btn" class="btn secondary compact" type="button">I saved them</button>
+            </div>
+          </div>
+        `
+            : ""
+        }
+
+        ${
+          !totpEnabled
+            ? state.totpSetup
+              ? `
+            <div class="mt-md" style="padding:12px;border:1px solid var(--border);border-radius:10px;">
+              <strong>Step 1: Add to your authenticator app</strong>
+              <div class="field mt-sm">
+                <label>Manual secret</label>
+                <div class="mono" style="word-break:break-all;">${escapeHtml(state.totpSetup.secret)}</div>
+              </div>
+              <div class="field">
+                <label>otpauth:// URI</label>
+                <div class="mono" style="word-break:break-all;font-size:12px;">${escapeHtml(state.totpSetup.otpauth_uri)}</div>
+              </div>
+              <div class="row mb-md">
+                <button id="totp-copy-uri-btn" class="btn secondary compact" type="button">Copy otpauth URI</button>
+                <button id="totp-cancel-setup-btn" class="btn secondary compact" type="button" ${state.mfaBusy ? "disabled" : ""}>Cancel</button>
+              </div>
+              <form id="totp-confirm-form">
+                <div class="field">
+                  <label for="totp-confirm-code-input">Step 2: Enter 6-digit verification code</label>
+                  <input
+                    id="totp-confirm-code-input"
+                    type="text"
+                    inputmode="numeric"
+                    autocomplete="one-time-code"
+                    placeholder="123456"
+                    value="${escapeHtml(state.totpConfirmCode)}"
+                    ${state.mfaBusy ? "disabled" : ""}
+                    required
+                  />
+                </div>
+                <button type="submit" class="btn" ${state.mfaBusy ? "disabled" : ""}>
+                  ${state.mfaBusy ? "Verifying…" : "Confirm &amp; enable TOTP"}
+                </button>
+              </form>
+            </div>
+          `
+              : `
+            <div class="row mt-md">
+              <button id="totp-setup-btn" class="btn" type="button" ${state.mfaBusy ? "disabled" : ""}>
+                ${state.mfaBusy ? "Starting…" : "Set up authenticator (TOTP)"}
+              </button>
+            </div>
+          `
+            : `
+          <form id="totp-disable-form" class="mt-md" style="padding:12px;border:1px solid var(--border);border-radius:10px;">
+            <strong>Disable authenticator (TOTP)</strong>
+            <div class="muted-sm mt-sm mb-md">Requires both your account password and a current 6-digit TOTP or backup code.</div>
+            <div class="field">
+              <label for="totp-disable-password-input">Account password</label>
+              <input
+                id="totp-disable-password-input"
+                type="password"
+                placeholder="••••••••"
+                value="${escapeHtml(state.totpDisablePassword)}"
+                ${state.mfaBusy ? "disabled" : ""}
+                required
+              />
+            </div>
+            <div class="field">
+              <label for="totp-disable-code-input">Current TOTP or backup code</label>
+              <input
+                id="totp-disable-code-input"
+                type="text"
+                autocomplete="one-time-code"
+                placeholder="123456 or backup code"
+                value="${escapeHtml(state.totpDisableCode)}"
+                ${state.mfaBusy ? "disabled" : ""}
+                required
+              />
+            </div>
+            <button type="submit" class="btn danger compact" ${state.mfaBusy ? "disabled" : ""}>
+              ${state.mfaBusy ? "Disabling…" : "Disable TOTP"}
+            </button>
+          </form>
+        `
+        }
+
+        <div class="mt-lg">
+          <h3>Registered passkeys</h3>
+          ${
+            passkeys.length === 0
+              ? `<p class="muted-sm mt-sm">No passkeys registered on this account.</p>`
+              : `
+            <div class="mt-sm" style="display:flex;flex-direction:column;gap:8px;">
+              ${passkeys
+                .map(
+                  (pk) => `
+                <div class="row" style="justify-content:space-between;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:8px;">
+                  <div>
+                    <strong>${escapeHtml(pk.label || "Passkey")}</strong>
+                    <div class="muted-sm">
+                      Added ${escapeHtml(pk.created_at)}${pk.last_used_at ? ` · Last used ${escapeHtml(pk.last_used_at)}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn danger compact"
+                    data-revoke-passkey="${escapeHtml(pk.id)}"
+                    data-revoke-passkey-label="${escapeHtml(pk.label || "Passkey")}"
+                    ${state.mfaBusy ? "disabled" : ""}
+                  >Revoke</button>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          `
+          }
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Data &amp; GDPR account controls</h2>
+        <p class="subtitle">
+          Export a portable JSON archive of your account (GDPR Article 20) or permanently delete your account and cloud captures.
+        </p>
+
+        ${state.gdprNotice ? `<div class="alert ok mt-md">${escapeHtml(state.gdprNotice)}</div>` : ""}
+        ${state.gdprError ? `<div class="alert err mt-md">${escapeHtml(state.gdprError)}</div>` : ""}
+
+        <div class="mt-md">
+          <h3>Export my data</h3>
+          <p class="muted-sm mt-sm mb-md">
+            Downloads your profile, linked devices, body sites, capture metadata, and analysis results as JSON.
+          </p>
+          <button id="gdpr-export-btn" class="btn secondary" type="button" ${state.gdprExportBusy ? "disabled" : ""}>
+            ${state.gdprExportBusy ? "Exporting…" : "Export My Data (JSON)"}
+          </button>
+        </div>
+
+        <form id="gdpr-delete-form" class="mt-lg" style="padding:12px;border:1px solid var(--danger, #c53030);border-radius:10px;">
+          <h3>Delete account</h3>
+          <p class="muted-sm mt-sm mb-md">
+            Permanently deletes your account, cloud captures, analysis results, body sites, and passkeys, and unclaims your linked Loupe instruments. This action cannot be undone.
+          </p>
+          <div class="field">
+            <label for="gdpr-delete-password-input">Confirm your password</label>
+            <input
+              id="gdpr-delete-password-input"
+              type="password"
+              placeholder="••••••••"
+              value="${escapeHtml(state.deleteAccountPassword)}"
+              ${state.deleteAccountBusy ? "disabled" : ""}
+              required
+            />
+          </div>
+          <label class="row mb-md" style="gap:8px;align-items:flex-start;cursor:pointer;">
+            <input
+              id="gdpr-delete-confirm-chk"
+              type="checkbox"
+              ${state.deleteAccountConfirm ? "checked" : ""}
+              ${state.deleteAccountBusy ? "disabled" : ""}
+            />
+            <span class="muted-sm">I understand this permanently deletes my account and all cloud captures.</span>
+          </label>
+          <button
+            type="submit"
+            class="btn danger"
+            ${!state.deleteAccountConfirm || state.deleteAccountBusy ? "disabled" : ""}
+          >
+            ${state.deleteAccountBusy ? "Deleting account…" : "Delete Account Permanently"}
+          </button>
+        </form>
+      </section>
+    </div>
+  `;
+}
+
 function renderAuthView(): string {
   const caps = state.capabilities;
   return `
@@ -2558,6 +3028,30 @@ function renderAuthView(): string {
           `
               : ""
           }
+          ${
+            state.authMode === "login"
+              ? `
+          <div class="field">
+            <label for="totp-code-input">
+              ${
+                state.authMfaRequired
+                  ? "Authenticator or backup code (required)"
+                  : "Authenticator or backup code (optional, if 2FA enabled)"
+              }
+            </label>
+            <input
+              id="totp-code-input"
+              type="text"
+              autocomplete="one-time-code"
+              placeholder="6-digit code or backup code"
+              value="${escapeHtml(state.authTotpCode)}"
+              ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}
+              ${state.authMfaRequired ? "required" : ""}
+            />
+          </div>
+          `
+              : ""
+          }
           <div class="row">
             <button type="submit" class="btn" ${state.profile.localOnlyMode || state.authBusy ? "disabled" : ""}>
               ${
@@ -2592,6 +3086,8 @@ function renderAuthView(): string {
         }
       </section>
     </div>
+
+    ${renderAccountSecurityAndGdprSection()}
   `;
 }
 
@@ -3547,6 +4043,8 @@ function renderSettingsView(): string {
         />
       </div>
     </section>
+
+    ${renderAccountSecurityAndGdprSection()}
   `;
 }
 
@@ -3855,6 +4353,8 @@ function bindEvents(): void {
     state.authMode = "login";
     state.authError = null;
     state.authNotice = null;
+    state.authMfaRequired = false;
+    state.authTotpCode = "";
     render();
   });
 
@@ -3862,6 +4362,8 @@ function bindEvents(): void {
     state.authMode = "register";
     state.authError = null;
     state.authNotice = null;
+    state.authMfaRequired = false;
+    state.authTotpCode = "";
     render();
   });
 
@@ -3869,7 +4371,13 @@ function bindEvents(): void {
     state.authMode = "forgot";
     state.authError = null;
     state.authNotice = null;
+    state.authMfaRequired = false;
+    state.authTotpCode = "";
     render();
+  });
+
+  document.querySelector("#totp-code-input")?.addEventListener("input", (ev) => {
+    state.authTotpCode = (ev.target as HTMLInputElement).value;
   });
 
   document.querySelector("#ai-question-input")?.addEventListener("input", (ev) => {
@@ -3890,16 +4398,114 @@ function bindEvents(): void {
     const email = document.querySelector<HTMLInputElement>("#email-input")?.value.trim();
     const password = document.querySelector<HTMLInputElement>("#password-input")?.value ?? "";
     const displayName = document.querySelector<HTMLInputElement>("#display-name-input")?.value;
+    const totpCode = document.querySelector<HTMLInputElement>("#totp-code-input")?.value.trim();
     if (!email || (state.authMode !== "forgot" && !password)) return;
     const urlInput = document.querySelector<HTMLInputElement>("#server-url-input");
     if (urlInput && urlInput.value.trim()) {
       state.profile.serverUrl = urlInput.value.trim();
     }
-    void handleAuthSubmit(email, password, displayName);
+    void handleAuthSubmit(email, password, displayName, totpCode || undefined);
   });
 
   document.querySelector("#signout-btn")?.addEventListener("click", () => {
     void handleAuthLogout();
+  });
+
+  // Account MFA & GDPR controls (shown on Account & Settings tabs when signed in)
+  document.querySelector("#mfa-refresh-btn")?.addEventListener("click", () => {
+    void handleRefreshMfaStatus();
+  });
+
+  document.querySelector("#totp-setup-btn")?.addEventListener("click", () => {
+    void handleStartTotpSetup();
+  });
+
+  document.querySelector("#totp-cancel-setup-btn")?.addEventListener("click", () => {
+    handleCancelTotpSetup();
+  });
+
+  document.querySelector("#totp-copy-uri-btn")?.addEventListener("click", () => {
+    const uri = state.totpSetup?.otpauth_uri;
+    if (uri && navigator.clipboard) {
+      void navigator.clipboard.writeText(uri).then(() => {
+        state.mfaNotice = "Copied otpauth:// URI to clipboard.";
+        render();
+      });
+    }
+  });
+
+  document.querySelector("#totp-copy-backup-btn")?.addEventListener("click", () => {
+    if (state.totpBackupCodes && navigator.clipboard) {
+      void navigator.clipboard.writeText(state.totpBackupCodes.join("\n")).then(() => {
+        state.mfaNotice = "Copied backup codes to clipboard.";
+        render();
+      });
+    }
+  });
+
+  document.querySelector("#totp-dismiss-backup-btn")?.addEventListener("click", () => {
+    state.totpBackupCodes = null;
+    render();
+  });
+
+  document.querySelector("#totp-confirm-code-input")?.addEventListener("input", (ev) => {
+    state.totpConfirmCode = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector<HTMLFormElement>("#totp-confirm-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const code =
+      document.querySelector<HTMLInputElement>("#totp-confirm-code-input")?.value ??
+      state.totpConfirmCode;
+    void handleConfirmTotpSetup(code);
+  });
+
+  document.querySelector("#totp-disable-password-input")?.addEventListener("input", (ev) => {
+    state.totpDisablePassword = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector("#totp-disable-code-input")?.addEventListener("input", (ev) => {
+    state.totpDisableCode = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector<HTMLFormElement>("#totp-disable-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const password =
+      document.querySelector<HTMLInputElement>("#totp-disable-password-input")?.value ??
+      state.totpDisablePassword;
+    const code =
+      document.querySelector<HTMLInputElement>("#totp-disable-code-input")?.value ??
+      state.totpDisableCode;
+    void handleDisableTotp(password, code);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-revoke-passkey]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.revokePasskey;
+      const label = btn.dataset.revokePasskeyLabel || "Passkey";
+      if (id) void handleRevokePasskey(id, label);
+    });
+  });
+
+  document.querySelector("#gdpr-export-btn")?.addEventListener("click", () => {
+    void handleExportMyData();
+  });
+
+  document.querySelector("#gdpr-delete-password-input")?.addEventListener("input", (ev) => {
+    state.deleteAccountPassword = (ev.target as HTMLInputElement).value;
+  });
+
+  document.querySelector<HTMLInputElement>("#gdpr-delete-confirm-chk")?.addEventListener("change", (ev) => {
+    state.deleteAccountConfirm = (ev.target as HTMLInputElement).checked;
+    render();
+  });
+
+  document.querySelector<HTMLFormElement>("#gdpr-delete-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const password =
+      document.querySelector<HTMLInputElement>("#gdpr-delete-password-input")?.value ??
+      state.deleteAccountPassword;
+    void handleDeleteMyAccount(password);
   });
 
   document.querySelector("#refresh-cloud-devices-btn")?.addEventListener("click", () => {

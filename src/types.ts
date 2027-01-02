@@ -410,3 +410,21 @@ export interface AiFeedbackResponse {
   disclaimer: string;
   stateless: boolean;
 }
+
+export interface MfaPasskeySummary {
+  id: string;
+  label: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface MfaStatusResponse {
+  totp_enabled: boolean;
+  backup_codes_remaining: number;
+  passkeys: MfaPasskeySummary[];
+}
+
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+}

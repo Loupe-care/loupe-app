@@ -16,9 +16,10 @@ use loupe_client_core::{
     current_utc_rfc3339, now_unix_secs, AiFeedbackRequest, AiFeedbackResponse, BodySiteSummary,
     CaptureResultsResponse, CaptureSummary, CaptureUploadResponse, DemosaicConfig, DemosaicContext,
     DevSigningBundle, DeviceCert, DeviceClaimRequest, DeviceConfig, DeviceEvent, DeviceSession,
-    DeviceSummary, GammaMode, LoupeArchive, LoupeServerClient, PixelLayout, PreviewFrame,
-    QueuedUpload, RspHelloAck, ServerCapabilities, UploadQueue, UserSummary, VerificationReport,
-    DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR, DEV_LOCAL_CA_KEY_ID,
+    DeviceSummary, GammaMode, LoupeArchive, LoupeError, LoupeServerClient, PixelLayout,
+    PreviewFrame, QueuedUpload, RspHelloAck, ServerCapabilities, UploadQueue, UserSummary,
+    VerificationReport, DEFAULT_FACTORY_CA_PUBKEY, DEFAULT_SERVER_URL, DEFAULT_WIFI_ADDR,
+    DEV_LOCAL_CA_KEY_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, Response};
@@ -1204,6 +1205,7 @@ pub struct CloudSessionView {
 
 pub struct CloudSessionManager {
     state: Mutex<CloudSessionState>,
+    refresh_lock: Mutex<()>,
     session_path: PathBuf,
 }
 
@@ -1215,6 +1217,7 @@ impl CloudSessionManager {
             .unwrap_or_default();
         Self {
             state: Mutex::new(state),
+            refresh_lock: Mutex::new(()),
             session_path,
         }
     }
@@ -1228,16 +1231,95 @@ impl CloudSessionManager {
         }
     }
 
-    async fn authed_client(&self) -> Result<LoupeServerClient, String> {
+    async fn clear_session(&self) {
+        let mut guard = self.state.lock().await;
+        guard.access_token = None;
+        guard.refresh_token = None;
+        guard.user = None;
+        self.persist(&guard);
+    }
+
+    async fn authed_client_with_token(&self) -> Result<(LoupeServerClient, String), String> {
         let guard = self.state.lock().await;
         let token = guard
             .access_token
             .as_deref()
             .filter(|t| !t.is_empty())
-            .ok_or_else(|| "not signed in to a Loupe server".to_string())?;
-        LoupeServerClient::new(&guard.server_url)
-            .map(|c| c.with_auth_token(token))
-            .map_err(|e| e.to_string())
+            .ok_or_else(|| "not signed in to a Loupe server".to_string())?
+            .to_string();
+        let client = LoupeServerClient::new(&guard.server_url)
+            .map(|c| c.with_auth_token(token.clone()))
+            .map_err(|e| e.to_string())?;
+        Ok((client, token))
+    }
+
+    async fn refresh_after_unauthorized(
+        &self,
+        failed_token: &str,
+    ) -> Result<LoupeServerClient, String> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+
+        let (server_url, refresh_token) = {
+            let guard = self.state.lock().await;
+            // If a concurrent request already refreshed and rotated the token, reuse it.
+            if let Some(current_token) = guard.access_token.as_deref().filter(|t| !t.is_empty()) {
+                if current_token != failed_token {
+                    return LoupeServerClient::new(&guard.server_url)
+                        .map(|c| c.with_auth_token(current_token))
+                        .map_err(|e| e.to_string());
+                }
+            }
+            (guard.server_url.clone(), guard.refresh_token.clone())
+        };
+
+        let Some(rt) = refresh_token.as_deref().filter(|t| !t.is_empty()) else {
+            self.clear_session().await;
+            return Err("Session expired; please sign in again.".to_string());
+        };
+
+        let mut client = LoupeServerClient::new(&server_url).map_err(|e| e.to_string())?;
+        match client.refresh_tokens(rt).await {
+            Ok(tokens) => {
+                let new_access = tokens.access_token.clone();
+                {
+                    let mut guard = self.state.lock().await;
+                    guard.access_token = Some(tokens.access_token);
+                    if tokens.refresh_token.is_some() {
+                        guard.refresh_token = tokens.refresh_token;
+                    }
+                    if let Some(user) = tokens.user {
+                        guard.user = Some(user);
+                    }
+                    self.persist(&guard);
+                }
+                LoupeServerClient::new(&server_url)
+                    .map(|c| c.with_auth_token(new_access))
+                    .map_err(|e| e.to_string())
+            }
+            Err(refresh_err) => {
+                self.clear_session().await;
+                Err(format!(
+                    "Session expired and token refresh failed ({refresh_err}); please sign in again."
+                ))
+            }
+        }
+    }
+
+    /// Run an authenticated API call with automatic single-retry JWT refresh on `401 Unauthorized`.
+    async fn run_authed<T, F, Fut>(&self, mut op: F) -> Result<T, String>
+    where
+        F: FnMut(LoupeServerClient) -> Fut,
+        Fut: std::future::Future<Output = Result<T, LoupeError>>,
+    {
+        let (client, used_token) = self.authed_client_with_token().await?;
+        match op(client).await {
+            Ok(val) => Ok(val),
+            Err(err) if err.is_unauthorized() => {
+                let refreshed = self.refresh_after_unauthorized(&used_token).await?;
+                op(refreshed).await.map_err(|e| e.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -1325,8 +1407,9 @@ async fn auth_logout(cloud: State<'_, CloudSessionManager>) -> Result<CloudSessi
 
 #[tauri::command]
 async fn auth_me(cloud: State<'_, CloudSessionManager>) -> Result<UserSummary, String> {
-    let client = cloud.authed_client().await?;
-    let user = client.get_me().await.map_err(|e| e.to_string())?;
+    let user = cloud
+        .run_authed(|client| async move { client.get_me().await })
+        .await?;
     let mut guard = cloud.state.lock().await;
     guard.user = Some(user.clone());
     cloud.persist(&guard);
@@ -1337,8 +1420,9 @@ async fn auth_me(cloud: State<'_, CloudSessionManager>) -> Result<UserSummary, S
 async fn list_cloud_devices(
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Vec<DeviceSummary>, String> {
-    let client = cloud.authed_client().await?;
-    client.list_devices().await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| async move { client.list_devices().await })
+        .await
 }
 
 #[tauri::command]
@@ -1347,19 +1431,23 @@ async fn unlink_cloud_device(
     password: String,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<DeviceSummary, String> {
-    let client = cloud.authed_client().await?;
-    client
-        .unlink_device(device_id.trim(), &password)
+    let trimmed_id = device_id.trim().to_string();
+    cloud
+        .run_authed(|client| {
+            let id = trimmed_id.clone();
+            let pw = password.clone();
+            async move { client.unlink_device(&id, &pw).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 async fn list_body_sites(
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Vec<BodySiteSummary>, String> {
-    let client = cloud.authed_client().await?;
-    client.list_body_sites().await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| async move { client.list_body_sites().await })
+        .await
 }
 
 #[tauri::command]
@@ -1368,14 +1456,18 @@ async fn create_body_site(
     notes: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<BodySiteSummary, String> {
-    let client = cloud.authed_client().await?;
-    client
-        .create_body_site(
-            label.trim(),
-            notes.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        )
+    let trimmed_label = label.trim().to_string();
+    let trimmed_notes = notes.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    cloud
+        .run_authed(|client| {
+            let lbl = trimmed_label.clone();
+            let n = trimmed_notes.clone();
+            async move { client.create_body_site(&lbl, n.as_deref()).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1384,7 +1476,6 @@ async fn upload_capture_file(
     body_site_id: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<CaptureUploadResponse, String> {
-    let client = cloud.authed_client().await?;
     let p = PathBuf::from(path.trim());
     let filename = p
         .file_name()
@@ -1392,10 +1483,14 @@ async fn upload_capture_file(
         .unwrap_or("capture.loupe")
         .to_string();
     let bytes = fs::read(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-    client
-        .upload_capture(&filename, bytes, body_site_id.as_deref())
+    cloud
+        .run_authed(|client| {
+            let fname = filename.clone();
+            let data = bytes.clone();
+            let site_id = body_site_id.clone();
+            async move { client.upload_capture(&fname, data, site_id.as_deref()).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1403,11 +1498,12 @@ async fn list_cloud_captures(
     body_site_id: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Vec<CaptureSummary>, String> {
-    let client = cloud.authed_client().await?;
-    client
-        .list_captures_filtered(body_site_id.as_deref(), None)
+    cloud
+        .run_authed(|client| {
+            let site_id = body_site_id.clone();
+            async move { client.list_captures_filtered(site_id.as_deref(), None).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1415,11 +1511,13 @@ async fn get_capture_results(
     capture_id: String,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<CaptureResultsResponse, String> {
-    let client = cloud.authed_client().await?;
-    client
-        .get_capture_results(capture_id.trim())
+    let cid = capture_id.trim().to_string();
+    cloud
+        .run_authed(|client| {
+            let id = cid.clone();
+            async move { client.get_capture_results(&id).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1429,11 +1527,17 @@ async fn get_result_artifact(
     artifact_name: String,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Response, String> {
-    let client = cloud.authed_client().await?;
-    let bytes = client
-        .get_result_artifact(capture_id.trim(), result_id.trim(), artifact_name.trim())
-        .await
-        .map_err(|e| e.to_string())?;
+    let cid = capture_id.trim().to_string();
+    let rid = result_id.trim().to_string();
+    let name = artifact_name.trim().to_string();
+    let bytes = cloud
+        .run_authed(|client| {
+            let c = cid.clone();
+            let r = rid.clone();
+            let n = name.clone();
+            async move { client.get_result_artifact(&c, &r, &n).await }
+        })
+        .await?;
     Ok(Response::new(bytes))
 }
 
@@ -1489,7 +1593,8 @@ async fn process_upload_queue(
     queue_mgr: State<'_, UploadQueueManager>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<Vec<QueuedUpload>, String> {
-    let client = cloud.authed_client().await?;
+    // Verify we have an authenticated session before marking items uploading.
+    let _ = cloud.authed_client_with_token().await?;
     let due = {
         let guard = queue_mgr.queue.lock().await;
         guard.due_items(now_unix_secs())
@@ -1504,11 +1609,17 @@ async fn process_upload_queue(
                 let filename = Path::new(&item.local_path)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("capture.loupe");
-                client
-                    .upload_capture(filename, bytes, item.body_site_id.as_deref())
+                    .unwrap_or("capture.loupe")
+                    .to_string();
+                let site_id = item.body_site_id.clone();
+                cloud
+                    .run_authed(|client| {
+                        let fname = filename.clone();
+                        let data = bytes.clone();
+                        let sid = site_id.clone();
+                        async move { client.upload_capture(&fname, data, sid.as_deref()).await }
+                    })
                     .await
-                    .map_err(|e| e.to_string())
             }
             Err(e) => Err(format!("failed to read local archive: {e}")),
         };
@@ -1532,11 +1643,9 @@ async fn claim_connected_device(
     device_mgr: State<'_, DeviceManager>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<DeviceSummary, String> {
-    let client = cloud.authed_client().await?;
-    let challenge = client
-        .request_device_challenge()
-        .await
-        .map_err(|e| e.to_string())?;
+    let challenge = cloud
+        .run_authed(|client| async move { client.request_device_challenge().await })
+        .await?;
     let nonce_vec = BASE64_STANDARD
         .decode(challenge.nonce_b64.trim())
         .map_err(|e| format!("invalid server challenge nonce base64: {e}"))?;
@@ -1576,7 +1685,12 @@ async fn claim_connected_device(
         }),
         firmware_version: fw_ver.filter(|s| !s.is_empty()),
     };
-    client.claim_device(&req).await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| {
+            let claim_req = req.clone();
+            async move { client.claim_device(&claim_req).await }
+        })
+        .await
 }
 
 #[tauri::command]
@@ -1596,8 +1710,9 @@ async fn auth_forgot_password(
 async fn auth_export_data(
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<serde_json::Value, String> {
-    let client = cloud.authed_client().await?;
-    client.export_my_data().await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| async move { client.export_my_data().await })
+        .await
 }
 
 #[tauri::command]
@@ -1605,16 +1720,13 @@ async fn auth_delete_account(
     password: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<String, String> {
-    let client = cloud.authed_client().await?;
-    let resp = client
-        .delete_my_account(password.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut guard = cloud.state.lock().await;
-    guard.access_token = None;
-    guard.refresh_token = None;
-    guard.user = None;
-    cloud.persist(&guard);
+    let resp = cloud
+        .run_authed(|client| {
+            let pw = password.clone();
+            async move { client.delete_my_account(pw.as_deref()).await }
+        })
+        .await?;
+    cloud.clear_session().await;
     Ok(resp.detail)
 }
 
@@ -1622,16 +1734,18 @@ async fn auth_delete_account(
 async fn auth_mfa_status(
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<serde_json::Value, String> {
-    let client = cloud.authed_client().await?;
-    client.get_mfa_status().await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| async move { client.get_mfa_status().await })
+        .await
 }
 
 #[tauri::command]
 async fn auth_totp_setup(
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<serde_json::Value, String> {
-    let client = cloud.authed_client().await?;
-    client.totp_setup().await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| async move { client.totp_setup().await })
+        .await
 }
 
 #[tauri::command]
@@ -1639,8 +1753,12 @@ async fn auth_totp_confirm(
     code: String,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<serde_json::Value, String> {
-    let client = cloud.authed_client().await?;
-    client.totp_confirm(&code).await.map_err(|e| e.to_string())
+    cloud
+        .run_authed(|client| {
+            let c = code.clone();
+            async move { client.totp_confirm(&c).await }
+        })
+        .await
 }
 
 #[tauri::command]
@@ -1649,11 +1767,13 @@ async fn auth_totp_disable(
     code: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<String, String> {
-    let client = cloud.authed_client().await?;
-    let resp = client
-        .totp_disable(&password, code.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = cloud
+        .run_authed(|client| {
+            let pw = password.clone();
+            let c = code.clone();
+            async move { client.totp_disable(&pw, c.as_deref()).await }
+        })
+        .await?;
     Ok(resp.detail)
 }
 
@@ -1662,11 +1782,13 @@ async fn auth_delete_passkey(
     passkey_id: String,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<String, String> {
-    let client = cloud.authed_client().await?;
-    let resp = client
-        .delete_passkey(passkey_id.trim())
-        .await
-        .map_err(|e| e.to_string())?;
+    let id = passkey_id.trim().to_string();
+    let resp = cloud
+        .run_authed(|client| {
+            let pk = id.clone();
+            async move { client.delete_passkey(&pk).await }
+        })
+        .await?;
     Ok(resp.detail)
 }
 
@@ -1679,7 +1801,6 @@ async fn request_ai_feedback(
     byo_api_key: Option<String>,
     cloud: State<'_, CloudSessionManager>,
 ) -> Result<AiFeedbackResponse, String> {
-    let client = cloud.authed_client().await?;
     let req = AiFeedbackRequest {
         body_site_label: body_site_label.and_then(|s| {
             let t = s.trim().to_string();
@@ -1692,10 +1813,13 @@ async fn request_ai_feedback(
             if t.is_empty() { None } else { Some(t) }
         }),
     };
-    client
-        .request_ai_feedback(&req, byo_api_key.as_deref())
+    cloud
+        .run_authed(|client| {
+            let r = req.clone();
+            let key = byo_api_key.clone();
+            async move { client.request_ai_feedback(&r, key.as_deref()).await }
+        })
         .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

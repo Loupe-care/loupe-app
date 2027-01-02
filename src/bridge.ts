@@ -24,11 +24,13 @@ import {
   type LocalAnalysisSummary,
   type LocalCaptureEntry,
   type LongitudinalComparisonView,
+  type MfaStatusResponse,
   type PackagedArchiveSummary,
   type PlatformInfo,
   type PreviewFramePacket,
   type QueuedUpload,
   type ServerCapabilities,
+  type TotpSetupResponse,
   type UserSummary,
   type VerificationReport,
 } from "./types";
@@ -357,22 +359,93 @@ function writeBrowserSession(s: BrowserSession): CloudSessionView {
   };
 }
 
+let browserRefreshPromise: Promise<string> | null = null;
+
+async function refreshBrowserAccessToken(base: string, failedToken: string): Promise<string> {
+  if (browserRefreshPromise) {
+    return browserRefreshPromise;
+  }
+  const run = (async () => {
+    const current = readBrowserSession();
+    if (current.access_token && current.access_token !== failedToken) {
+      return current.access_token;
+    }
+    if (!current.refresh_token) {
+      writeBrowserSession({
+        server_url: current.server_url,
+        access_token: null,
+        refresh_token: null,
+        user: null,
+      });
+      throw new Error("Session expired; please sign in again.");
+    }
+    const res = await fetch(`${base}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ refresh_token: current.refresh_token }),
+    });
+    if (!res.ok) {
+      writeBrowserSession({
+        server_url: current.server_url,
+        access_token: null,
+        refresh_token: null,
+        user: null,
+      });
+      throw new Error("Session expired; please sign in again.");
+    }
+    const data = (await res.json()) as {
+      access_token: string;
+      refresh_token?: string | null;
+      user?: UserSummary | null;
+    };
+    writeBrowserSession({
+      server_url: current.server_url,
+      access_token: data.access_token,
+      refresh_token: data.refresh_token ?? current.refresh_token,
+      user: data.user ?? current.user,
+    });
+    return data.access_token;
+  })();
+  browserRefreshPromise = run;
+  try {
+    return await run;
+  } finally {
+    browserRefreshPromise = null;
+  }
+}
+
 async function browserFetchJson<T>(
   path: string,
   init: RequestInit = {},
-  overrideUrl?: string
+  overrideUrl?: string,
+  allowRefresh = true
 ): Promise<T> {
   const sess = readBrowserSession();
   const base = (overrideUrl ?? sess.server_url).trim().replace(/\/+$/, "");
   const headers = new Headers(init.headers ?? {});
   headers.set("Accept", "application/json");
-  if (sess.access_token && !overrideUrl) {
-    headers.set("Authorization", `Bearer ${sess.access_token}`);
+  const usedToken = !overrideUrl ? sess.access_token : null;
+  if (usedToken) {
+    headers.set("Authorization", `Bearer ${usedToken}`);
   }
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   const res = await fetch(`${base}${path}`, { ...init, headers });
+  if (res.status === 401 && allowRefresh && usedToken) {
+    const newToken = await refreshBrowserAccessToken(base, usedToken);
+    const retryHeaders = new Headers(headers);
+    retryHeaders.set("Authorization", `Bearer ${newToken}`);
+    const retryRes = await fetch(`${base}${path}`, { ...init, headers: retryHeaders });
+    if (!retryRes.ok) {
+      const text = await retryRes.text().catch(() => "");
+      throw new Error(`HTTP ${retryRes.status}: ${text || retryRes.statusText}`);
+    }
+    return (await retryRes.json()) as T;
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
@@ -852,30 +925,18 @@ export async function authDeleteAccount(password?: string): Promise<string> {
   return resp.detail;
 }
 
-export async function authMfaStatus(): Promise<{
-  totp_enabled: boolean;
-  backup_codes_remaining: number;
-  passkeys: Array<{
-    id: string;
-    label: string;
-    created_at: string;
-    last_used_at: string | null;
-  }>;
-}> {
+export async function authMfaStatus(): Promise<MfaStatusResponse> {
   if (isTauriRuntime()) {
-    return invoke("auth_mfa_status");
+    return invoke<MfaStatusResponse>("auth_mfa_status");
   }
-  return browserFetchJson("/api/v1/auth/mfa/status");
+  return browserFetchJson<MfaStatusResponse>("/api/v1/auth/mfa/status");
 }
 
-export async function authTotpSetup(): Promise<{
-  secret: string;
-  otpauth_uri: string;
-}> {
+export async function authTotpSetup(): Promise<TotpSetupResponse> {
   if (isTauriRuntime()) {
-    return invoke("auth_totp_setup");
+    return invoke<TotpSetupResponse>("auth_totp_setup");
   }
-  return browserFetchJson("/api/v1/auth/totp/setup", { method: "POST" });
+  return browserFetchJson<TotpSetupResponse>("/api/v1/auth/totp/setup", { method: "POST" });
 }
 
 export async function authTotpConfirm(code: string): Promise<{
