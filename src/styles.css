@@ -1234,6 +1234,7 @@ select:focus {
   border-color: var(--err-border);
   border-left-color: var(--err);
   color: var(--err-text);
+  font-weight: 700;
 }
 
 .verify-chain {

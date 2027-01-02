@@ -486,10 +486,121 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
+const reportedErrorCache = new Map<string, number>();
+
+function extractJsonErrorDetail(rawBody: string): string {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        return parsed.detail.trim();
+      }
+      if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+        const msgs = parsed.detail
+          .map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object" && "msg" in item) {
+              return String((item as { msg: unknown }).msg);
+            }
+            return "";
+          })
+          .filter(Boolean);
+        if (msgs.length > 0) return msgs.join("; ");
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return parsed.message.trim();
+      }
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+    } catch {
+      // Fall through to raw text
+    }
+  }
+  return trimmed;
+}
+
+function isUserInputOrExpectedError(status: number | null, message: string): boolean {
+  const lower = message.toLowerCase();
+  if (status !== null) {
+    if (status >= 500) return false; // Always report server-side 5xx
+    if (status === 401 || status === 422 || status === 429) return true;
+    // 4xx that clearly stems from user form input or normal auth flow
+    if (
+      /invalid (email|password|credentials|otp|totp|code|mfa)|already (exists|registered|in use)|password.*(short|weak|match|required)|missing required|field required|not found/i.test(
+        lower
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+  // Non-HTTP expected/user-action errors (device unplugged, user validation, offline)
+  return /not connected|no loupe|disconnected|skin seal|please enter|cannot be empty|offline|cancelled|canceled|timeout|timed out|failed to fetch|networkerror/i.test(
+    lower
+  );
+}
+
+function reportBugIfUnexpected(
+  status: number | null,
+  friendlyMsg: string,
+  originalErr: unknown
+): void {
+  if (isUserInputOrExpectedError(status, friendlyMsg)) {
+    return;
+  }
+  const now = Date.now();
+  const prev = reportedErrorCache.get(friendlyMsg) ?? 0;
+  if (now - prev < 30_000) {
+    return;
+  }
+  reportedErrorCache.set(friendlyMsg, now);
+  if (reportedErrorCache.size > 64) {
+    reportedErrorCache.clear();
+  }
+  const errObj =
+    originalErr instanceof Error ? originalErr : new Error(friendlyMsg);
+  const area =
+    status !== null && status >= 500
+      ? `http_${status}_server`
+      : status !== null
+        ? `http_${status}_unexpected`
+        : "ui_unexpected";
+  captureAppError(errObj, area);
+}
+
 function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (typeof err === "string" && err.trim()) return err;
-  return fallback;
+  let raw = "";
+  if (err instanceof Error && err.message) {
+    raw = err.message;
+  } else if (typeof err === "string" && err.trim()) {
+    raw = err.trim();
+  } else {
+    return fallback;
+  }
+
+  let status: number | null = null;
+  let friendly = raw;
+
+  // Match "Server returned HTTP 400: {...}" or "HTTP 500: ..." or "HTTP 400 from <url>"
+  const httpMatch = raw.match(
+    /^(?:Server returned\s+)?HTTP\s+(\d{3})(?:\s+from\s+\S+)?(?:\s*:\s*([\s\S]*))?$/i
+  );
+  if (httpMatch) {
+    status = Number(httpMatch[1]);
+    const detail = extractJsonErrorDetail(httpMatch[2] ?? "");
+    friendly = detail ? `Error ${status}: ${detail}` : `Error ${status}`;
+  } else {
+    const detail = extractJsonErrorDetail(raw);
+    if (detail && detail !== raw) {
+      friendly = detail;
+    }
+  }
+
+  reportBugIfUnexpected(status, friendly, err);
+  return friendly;
 }
 
 function formatBytes(bytes: number): string {
