@@ -178,7 +178,7 @@ interface ScanState {
   frameHeight: number;
   frameIsRawCfa: boolean;
   frameIsRaw8Lossless: boolean;
-  frameEncoding: "jpeg" | "rgba8" | "raw8";
+  frameEncoding: "jpeg" | "rgba8" | "raw8" | "h264";
   frameBytes: number;
   totalFrames: number;
   syntheticActive: boolean;
@@ -582,7 +582,14 @@ function updateScanHud(): void {
       modeChip.textContent = "TEST CFA · WebGL2";
       modeChip.className = "hud-chip raw";
     } else if (s.frameIsRawCfa) {
-      const eng = s.frameEncoding === "rgba8" ? "Rust CPU" : renderer?.usesWebGL2 ? "WebGL2" : "2D";
+      const eng =
+        s.frameEncoding === "rgba8"
+          ? "Rust CPU"
+          : s.frameEncoding === "h264"
+            ? "WebCodecs H.264"
+            : renderer?.usesWebGL2
+              ? "WebGL2"
+              : "2D";
       const prefix = s.frameIsRaw8Lossless ? "RAW8 LOSSLESS" : "RAW-CFA";
       modeChip.textContent = `${prefix} · ${eng}`;
       modeChip.className = "hud-chip raw";

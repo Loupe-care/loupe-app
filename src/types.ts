@@ -196,6 +196,8 @@ export interface PackagedArchiveSummary {
 
 export const PKT_FLAG_RAW_CFA = 1 << 1;
 export const PKT_FLAG_RAW8_UNCOMP = 1 << 2;
+export const PKT_FLAG_H264 = 1 << 3;
+export const PKT_FLAG_H264_KEYFRAME = 1 << 4;
 
 export const CFG_MASK_PREVIEW_ENABLED = 1 << 0;
 export const CFG_MASK_LIGHT_MODE = 1 << 1;
@@ -233,13 +235,14 @@ export const WIRE_XPORT_NONE = 0;
 export const WIRE_XPORT_WIFI = 1;
 export const WIRE_XPORT_USB = 2;
 
-export type PreviewFrameEncoding = "jpeg" | "rgba8" | "raw8";
+export type PreviewFrameEncoding = "jpeg" | "rgba8" | "raw8" | "h264";
 
 export interface PreviewFramePacket {
   seq: number;
   flags: number;
   isRawCfa: boolean;
   isRaw8Uncompressed: boolean;
+  isH264Keyframe: boolean;
   encoding: PreviewFrameEncoding;
   width: number;
   height: number;

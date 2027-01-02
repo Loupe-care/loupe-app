@@ -1,4 +1,4 @@
-//! USB-C Vendor-Specific Bulk transport (Interface 2, `EP2 OUT 0x02` / `EP2 IN 0x82`).
+//! USB-C Vendor-Specific Bulk transport (Interface 0, `EP2 OUT 0x02` / `EP2 IN 0x82`).
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::collections::VecDeque;
@@ -13,7 +13,7 @@ use crate::error::LoupeError;
 
 pub const LOUPE_USB_VID: u16 = 0x1209;
 pub const LOUPE_USB_PID: u16 = 0xA17A;
-pub const LOUPE_USB_VENDOR_IF: u8 = 2;
+pub const LOUPE_USB_VENDOR_IF: u8 = 0;
 pub const LOUPE_USB_EP_OUT: u8 = 0x02;
 pub const LOUPE_USB_EP_IN: u8 = 0x82;
 /// Exact multiple of 512-byte USB HS bulk MPS to prevent macOS IOUSBHost overrun errors.
@@ -39,7 +39,7 @@ pub struct UsbWriter {
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl UsbTransport {
-    /// Find and claim the first connected Loupe composite device (`1209:A17A`, IF 2).
+    /// Find and claim the first connected Loupe Vendor Bulk device (`1209:A17A`, IF 0).
     pub fn open_first() -> Result<Self, LoupeError> {
         let info = nusb::list_devices()
             .map_err(|e| LoupeError::Transport(format!("USB enumeration failed: {e}")))?

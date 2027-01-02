@@ -15,6 +15,10 @@ pub const PKT_FLAG_CRC32: u8 = 1 << 0;
 pub const PKT_FLAG_RAW_CFA: u8 = 1 << 1;
 /// Payload is an uncompressed bit-exact `1120x1360` 8-bit VD16GZ RGB-IR CFA mosaic.
 pub const PKT_FLAG_RAW8_UNCOMP: u8 = 1 << 2;
+/// Payload is an Annex-B H.264 access unit (`272x336` Wi-Fi preview via VENC).
+pub const PKT_FLAG_H264: u8 = 1 << 3;
+/// Marks an H.264 IDR keyframe carrying inline SPS/PPS headers.
+pub const PKT_FLAG_H264_KEYFRAME: u8 = 1 << 4;
 
 pub const CFG_MASK_PREVIEW_ENABLED: u32 = 1 << 0;
 pub const CFG_MASK_LIGHT_MODE: u32 = 1 << 1;
@@ -153,6 +157,14 @@ impl PacketHeader {
 
     pub fn is_raw8_uncompressed(&self) -> bool {
         (self.flags & PKT_FLAG_RAW8_UNCOMP) != 0
+    }
+
+    pub fn is_h264(&self) -> bool {
+        (self.flags & PKT_FLAG_H264) != 0
+    }
+
+    pub fn is_h264_keyframe(&self) -> bool {
+        (self.flags & PKT_FLAG_H264_KEYFRAME) != 0
     }
 
     pub fn encode(&self) -> [u8; PKT_HEADER_LEN] {

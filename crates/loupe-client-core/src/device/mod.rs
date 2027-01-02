@@ -18,7 +18,8 @@ pub use protocol::{
     CFG_MASK_GAIN_X100, CFG_MASK_JPEG_QUALITY, CFG_MASK_LIGHT_MODE, CFG_MASK_PREVIEW_ENABLED,
     CFG_MASK_PREVIEW_FPS, CFG_MASK_PREVIEW_RES, EVT_REASON_BURST_ABORTED,
     EVT_REASON_SKIN_SEAL_FAIL, EVT_REASON_THERMAL_FAULT, EVT_REASON_TRANSPORT_SWITCH,
-    LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_RAW8_UNCOMP, PKT_FLAG_RAW_CFA,
+    LOUPE_PROTO_VERSION, PKT_FLAG_CRC32, PKT_FLAG_H264, PKT_FLAG_H264_KEYFRAME,
+    PKT_FLAG_RAW8_UNCOMP, PKT_FLAG_RAW_CFA,
     PREVIEW_RES_AUTO, PREVIEW_RES_BINNED_272, PREVIEW_RES_FULL_1120, PREVIEW_RES_RAW8_1120,
     PROV_FLAG_HAS_CERT, PROV_FLAG_HAS_KEY, PROV_FLAG_HAS_LCAL, PROV_FLAG_HUK_WRAPPED,
     PROV_FLAG_NOR_FLASH_OK, PROV_STATUS_OK,
@@ -48,6 +49,16 @@ impl PreviewFrame {
     /// Returns `true` for direct lossless uncompressed `1120x1360` RAW8 frames (`PKT_FLAG_RAW8_UNCOMP`).
     pub fn is_raw8_uncompressed(&self) -> bool {
         (self.flags & PKT_FLAG_RAW8_UNCOMP) != 0
+    }
+
+    /// Returns `true` for Annex-B H.264 Wi-Fi preview frames (`PKT_FLAG_H264`).
+    pub fn is_h264(&self) -> bool {
+        (self.flags & PKT_FLAG_H264) != 0
+    }
+
+    /// Returns `true` for H.264 IDR keyframes (`PKT_FLAG_H264_KEYFRAME`).
+    pub fn is_h264_keyframe(&self) -> bool {
+        (self.flags & PKT_FLAG_H264_KEYFRAME) != 0
     }
 }
 

@@ -216,6 +216,9 @@ export class StrategyBDemosaicRenderer {
   private texture: WebGLTexture | null = null;
   private vao: WebGLVertexArrayObject | null = null;
   private options: Required<DemosaicRenderOptions>;
+  private h264Decoder: VideoDecoder | null = null;
+  private h264GotKeyframe = false;
+  private h264TsUs = 0;
 
   constructor(canvas: HTMLCanvasElement, options?: DemosaicRenderOptions) {
     this.canvas = canvas;
@@ -267,6 +270,10 @@ export class StrategyBDemosaicRenderer {
     }
     if (frame.encoding === "raw8") {
       this.renderRaw8(frame.payload, frame.width, frame.height);
+      return;
+    }
+    if (frame.encoding === "h264") {
+      this.renderH264(frame);
       return;
     }
 
@@ -498,7 +505,63 @@ export class StrategyBDemosaicRenderer {
     }
   }
 
+  private renderH264(frame: PreviewFramePacket): void {
+    if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+      return;
+    }
+    if (!this.h264Decoder || this.h264Decoder.state === "closed") {
+      this.h264GotKeyframe = false;
+      this.h264TsUs = 0;
+      const decoder = new VideoDecoder({
+        output: (vf: VideoFrame) => {
+          try {
+            const w = vf.displayWidth || vf.codedWidth || frame.width || 560;
+            const h = vf.displayHeight || vf.codedHeight || frame.height || 672;
+            this.renderImageSource(vf, w, h, false);
+          } finally {
+            vf.close();
+          }
+        },
+        error: (err: DOMException) => {
+          console.error("[loupe-app] WebCodecs H.264 decode error:", err);
+          this.h264GotKeyframe = false;
+        },
+      });
+      decoder.configure({
+        codec: "avc1.42001F",
+        codedWidth: frame.width || 560,
+        codedHeight: frame.height || 672,
+        optimizeForLatency: true,
+      });
+      this.h264Decoder = decoder;
+    }
+
+    if (!this.h264GotKeyframe) {
+      if (!frame.isH264Keyframe) {
+        return;
+      }
+      this.h264GotKeyframe = true;
+    }
+
+    const chunk = new EncodedVideoChunk({
+      type: frame.isH264Keyframe ? "key" : "delta",
+      timestamp: this.h264TsUs,
+      data: frame.payload,
+    });
+    this.h264TsUs += 33333;
+    this.h264Decoder.decode(chunk);
+  }
+
   public dispose(): void {
+    if (this.h264Decoder && this.h264Decoder.state !== "closed") {
+      try {
+        this.h264Decoder.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.h264Decoder = null;
+    this.h264GotKeyframe = false;
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
       if (this.vao) this.gl.deleteVertexArray(this.vao);
