@@ -16,9 +16,10 @@ pub const LOUPE_USB_PID: u16 = 0xA17A;
 pub const LOUPE_USB_VENDOR_IF: u8 = 0;
 pub const LOUPE_USB_EP_OUT: u8 = 0x02;
 pub const LOUPE_USB_EP_IN: u8 = 0x82;
-/// Exact multiple of 512-byte USB HS bulk MPS to prevent macOS IOUSBHost overrun errors.
+/// Exact multiple of 512-byte USB HS bulk MPS (matches firmware VND_TX_MAX_XFER = 64 KB)
+/// to minimize macOS IOUSBHost kernel round-trips per 1.52 MB RAW8 frame.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-const USB_READ_CHUNK: usize = 16 * 1024;
+const USB_READ_CHUNK: usize = 64 * 1024;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct UsbTransport {
